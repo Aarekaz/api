@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextInRotation, withPick } from "../../routes/training";
+import { nextInRotation, planToday, withPick } from "../../routes/training";
 
 const routines = [
   { id: "d1", weekdays: [], exercises: [{}] },
@@ -30,5 +30,28 @@ describe("withPick", () => {
 
   it("ignores a pick of a routine that no longer exists", () => {
     expect(withPick(planned, routines, "gone")).toMatchObject({ routine_id: "d1", picked: false });
+  });
+});
+
+describe("planToday", () => {
+  const withWeekday = [...routines, { id: "sat", weekdays: [6], exercises: [{}] }];
+
+  it("counts the rotation past a weekday routine done in between", () => {
+    const recent = [{ day: "2026-11-22", routine_id: "sat" }, { day: "2026-11-21", routine_id: "d1" }];
+    expect(planToday(withWeekday, recent, "2026-11-24")).toEqual({ routine_id: "d2", state: "next" });
+  });
+
+  it("counts past an archived routine (no longer listed)", () => {
+    const recent = [{ day: "2026-11-23", routine_id: "old" }, { day: "2026-11-22", routine_id: "d2" }];
+    // d2 on the 22nd, its rest day (the 23rd) has passed: d3.
+    expect(planToday(withWeekday, recent, "2026-11-24").routine_id).toBe("d3");
+  });
+
+  it("stays on whatever was ticked today, weekday routine included", () => {
+    expect(planToday(withWeekday, [{ day: "2026-11-24", routine_id: "sat" }], "2026-11-24")).toEqual({ routine_id: "sat", state: "doing" });
+  });
+
+  it("starts at the first workout with no history", () => {
+    expect(planToday(withWeekday, [], "2026-11-24")).toEqual({ routine_id: "d1", state: "first" });
   });
 });

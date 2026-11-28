@@ -113,6 +113,23 @@ export function nextInRotation(
 }
 
 /**
+ * The plan for today from recent workouts (newest first). Anything ticked today
+ * keeps today on that workout, whichever routine it is. Otherwise the rotation
+ * counts from the last workout that's in it, so a weekday or archived routine
+ * done in between doesn't send it back to Day 1.
+ */
+export function planToday(
+  routines: RotationRoutine[], recent: { day: string; routine_id: string }[], today: string,
+): { routine_id: string | null; state: "first" | "doing" | "next" | "rest" | "none" } {
+  const latest = recent[0];
+  if (latest && latest.day === today && routines.some((r) => r.id === latest.routine_id)) {
+    return { routine_id: latest.routine_id, state: "doing" };
+  }
+  const inRotation = new Set(routines.filter((r) => r.weekdays.length === 0).map((r) => r.id));
+  return nextInRotation(routines, recent.find((r) => inRotation.has(r.routine_id)) ?? null, today);
+}
+
+/**
  * Today's workout once your own pick is counted: a set already ticked today
  * wins (you're doing it), else the day you picked, else the plan. The plan's
  * own answer stays in planned_routine_id so a client can offer "back to plan".
@@ -389,14 +406,17 @@ app.get("/next", async (c) => {
   const [routineRows, lastRows, pickRows] = await c.env.DB.batch([
     c.env.DB.prepare("SELECT * FROM training_routines WHERE archived = 0 ORDER BY position, created_at"),
     c.env.DB.prepare(
-      "SELECT day, routine_id FROM training_sets WHERE routine_id IS NOT NULL AND day <= ? ORDER BY day DESC, done_at DESC LIMIT 1",
+      // Recent workouts, newest first: the rotation counts from the last one that's in it,
+      // so a weekday or archived routine in between doesn't send it back to Day 1.
+      "SELECT day, routine_id FROM training_sets WHERE routine_id IS NOT NULL AND day <= ? GROUP BY day, routine_id ORDER BY day DESC, MAX(done_at) DESC LIMIT 60",
     ).bind(today),
     c.env.DB.prepare("SELECT routine_id FROM training_picks WHERE day = ?").bind(today),
   ]);
   const routines = ((routineRows.results ?? []) as Record<string, unknown>[]).map(present) as unknown as RotationRoutine[];
-  const last = (lastRows.results?.[0] ?? null) as { day: string; routine_id: string } | null;
+  const recent = (lastRows.results ?? []) as { day: string; routine_id: string }[];
+  const last = recent[0] ?? null;
   const pick = (pickRows.results?.[0] ?? null) as { routine_id: string } | null;
-  const planned = nextInRotation(routines, last ?? null, today);
+  const planned = planToday(routines, recent, today);
   return c.json({ ...withPick(planned, routines, pick?.routine_id ?? null), last_day: last?.day ?? null, last_routine_id: last?.routine_id ?? null });
 });
 
@@ -445,7 +465,7 @@ app.post("/sets", async (c) => {
   const { exercise, set_number: set, ...b } = parsed.data;
   await c.env.DB.prepare(
     `INSERT INTO training_sets (routine_id, day, exercise, set_number, reps, weight, unit, done_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(day, exercise, set_number) DO UPDATE SET reps = excluded.reps, weight = excluded.weight, unit = excluded.unit, done_at = excluded.done_at`,
+     ON CONFLICT(day, exercise, set_number) DO UPDATE SET routine_id = COALESCE(excluded.routine_id, training_sets.routine_id), reps = excluded.reps, weight = excluded.weight, unit = excluded.unit, done_at = excluded.done_at`,
   ).bind(b.routine_id, b.day, exercise, Math.round(set), b.reps, b.weight, b.unit, new Date().toISOString()).run();
   return c.json({ ok: true });
 });
@@ -504,15 +524,15 @@ app.get("/bests", async (c) => {
 });
 
 /**
- * Days you trained, with the routine, how many sets, and when you started and
- * finished (the first and last set you ticked). ?days=90
+ * Days you trained, with the routine, how many sets, when you started and
+ * finished (the first and last set you ticked), and volume in kg (lb sets converted). ?days=90
  */
 app.get("/history", async (c) => {
   const days = Math.min(Math.max(Number(c.req.query("days")) || 90, 1), 3650);
   const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
   const { results } = await c.env.DB.prepare(
     `SELECT s.day, s.routine_id, r.name AS routine, COUNT(*) AS sets, MIN(s.done_at) AS started_at, MAX(s.done_at) AS ended_at,
-            ROUND(SUM(COALESCE(s.weight, 0) * COALESCE(s.reps, 0))) AS volume FROM training_sets AS s
+            ROUND(SUM(COALESCE(s.weight, 0) * (CASE WHEN LOWER(s.unit) = 'lb' THEN 0.45359237 ELSE 1 END) * COALESCE(s.reps, 0))) AS volume FROM training_sets AS s
      LEFT JOIN training_routines AS r ON r.id = s.routine_id WHERE s.day >= ? GROUP BY s.day, s.routine_id ORDER BY s.day DESC`,
   ).bind(since).all();
   return c.json({ days: results });
