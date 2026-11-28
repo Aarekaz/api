@@ -39,7 +39,7 @@ describe("projects route listings, featured and highlight", () => {
   };
 
   const createProject = async (body: Record<string, unknown>) => {
-    const response = await send("POST", "/", body);
+    const response = await send("POST", "/", { published: true, ...body });
     expect(response.status).toBe(201);
     const row = database.prepare("SELECT MAX(id) AS id FROM projects").get() as { id: number };
     return row.id;

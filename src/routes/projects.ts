@@ -30,6 +30,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 
@@ -49,8 +50,8 @@ apiTags.push({
   name: TAG,
   description: `The projects on anuragd.me/projects: what each one is, its links and where it is listed.
 
-**Public or private.** A project with \`published: true\` is on the site. \`published\` defaults to **true** when it is \
-left out, on POST and on PUT, so always send \`published: false\`. Agents create projects hidden. Only the owner puts one \
+**Public or private.** A project with \`published: true\` is on the site. A new project is hidden unless \
+\`published: true\` is sent, and a PUT without \`published\` keeps what is stored. Agents create projects hidden. Only the owner puts one \
 on the site, after a two-step confirm: show the project as it will appear, get a yes, then confirm once more. \`featured\` \
 also changes the site (up to three featured projects sit at the top), so leave it to the owner too.
 
@@ -62,7 +63,7 @@ see hidden ones. The website's token may only call GET /v1/projects, without tha
 
 **Uploads.** None. Projects have no images here.
 
-**Avoid.** PUT replaces every field, and a PUT without \`published\` publishes the project (and resets \`featured\`, \
+**Avoid.** PUT replaces every field but \`published\` (it resets \`featured\`, \
 \`sort_order\` and \`listings\`): use PATCH with only the fields you change. Don't write \`highlight\` yourself. DELETE \
 removes the project for good.`,
 });
@@ -74,7 +75,7 @@ const projectBodyDoc = describedFields(projectSchema, {
   tags: "The stack and topics, short: \"typescript\", \"swift\"",
   status: "active, wip, shipped or archived. The site marks wip as in progress and dims archived",
   sort_order: "Position in the list: higher comes first. Defaults to 0",
-  published: "true puts the project on anuragd.me. Defaults to true when left out: agents always send false. Only the owner publishes",
+  published: "true puts the project on anuragd.me. Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm",
   featured: "Shown at the top of the site's list (the first three). Defaults to false. Only the owner sets it",
   highlight: "One short line under the title, up to 80 characters. Written by the owner; leave it out",
   listings: "Where the project is listed, like an app store or plugin directory: { platform, status, url }. "
@@ -244,7 +245,7 @@ app.post("/", async (c) => {
       mapJsonField(validation.data.tags),
       validation.data.status ?? null,
       validation.data.sort_order ?? 0,
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       validation.data.featured === true ? 1 : 0,
       highlightValue(validation.data.highlight),
       mapJsonField(validation.data.listings),
@@ -268,7 +269,7 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE projects
-     SET title = ?, description = ?, links_json = ?, tags_json = ?, status = ?, sort_order = ?, published = ?, featured = ?, highlight = ?, listings_json = ?, updated_at = ?
+     SET title = ?, description = ?, links_json = ?, tags_json = ?, status = ?, sort_order = ?, published = COALESCE(?, published), featured = ?, highlight = ?, listings_json = ?, updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -278,7 +279,7 @@ app.put("/:id", async (c) => {
       mapJsonField(validation.data.tags),
       validation.data.status ?? null,
       validation.data.sort_order ?? 0,
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       validation.data.featured === true ? 1 : 0,
       highlightValue(validation.data.highlight),
       mapJsonField(validation.data.listings),

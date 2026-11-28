@@ -42,6 +42,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 
@@ -165,8 +166,8 @@ apiTags.push({
 starts, progress and finishes. The shelf also holds the site's collections: quotes (\`type\` quote), links (article), \
 visuals (visual) and wallpapers (wallpaper).
 
-**Public or private.** An item with \`published: true\` is on anuragd.me/shelf. \`published\` defaults to **true** when it \
-is left out, on POST and on PUT, so always send \`published: false\` (the app does the same). Agents add items hidden. Only \
+**Public or private.** An item with \`published: true\` is on anuragd.me/shelf. A new item is hidden unless \
+\`published: true\` is sent, and a PUT without \`published\` keeps what is stored. Agents add items hidden. Only \
 the owner puts one on the site, after a two-step confirm: show the item as it will appear, get a yes, then confirm once \
 more. GET /v1/shelf and GET /v1/shelf/{id} return published items only; add \`include_unpublished=1\` to see hidden ones. \
 The website's token may only call GET /v1/shelf, without that flag. Without \`type\` it leaves out anime, so the site never \
@@ -186,8 +187,7 @@ watching, want_to_watch. Shows and anime: watching, completed, want_to_watch, pa
 **Uploads.** None. \`image_url\` and the other image fields are stored as the link you give; they are not copied into this \
 API's storage.
 
-**Avoid.** PUT replaces every field: a PUT without \`published\` publishes the item, and one without \`date_added\` clears \
-it. Use PATCH with only the fields you change (null clears a rating, date or note). Only log a finish or rating the owner \
+**Avoid.** PUT replaces every field but \`published\`: one without \`date_added\` clears it. Use PATCH with only the fields you change (null clears a rating, date or note). Only log a finish or rating the owner \
 told you about. DELETE removes the item and its diary for good.`,
 });
 // The request bodies with their field notes. shelfItemBaseSchema is also the base of the shelf
@@ -204,7 +204,7 @@ const shelfFieldDocs = {
   drawer: "Which shelf section a movie or show sits in on the site: movies or shows. Leave it out otherwise",
   tags: "A list of strings. Lookups add key:value tags like \"tmdb_id:603\" and \"year:1999\"",
   date_added: "When it was added (ISO 8601). Defaults to now on POST",
-  published: "true puts the item on anuragd.me/shelf. Defaults to true when left out: agents always send false. Only the owner publishes",
+  published: "true puts the item on anuragd.me/shelf. Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm",
   status: "Where it stands; must fit the type (see the Shelf guide). Prefer POST /v1/shelf/{id}/log to change it",
   rating: "Only the owner's own rating, never one from a review site. Read with `rating_scale`",
   rating_scale: "5 or 10: what `rating` is out of",
@@ -531,7 +531,7 @@ app.post("/", async (c) => {
       validation.data.drawer ?? null,
       mapJsonField(validation.data.tags),
       dateAdded,
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       ...shelfStateParams(validation.data),
       ...shelfControlParams(validation.data),
       createdAt,
@@ -556,7 +556,7 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE shelf_items
-     SET type = ?, title = ?, quote = ?, author = ?, source = ?, url = ?, note = ?, image_url = ?, drawer = ?, tags_json = ?, date_added = ?, published = ?,
+     SET type = ?, title = ?, quote = ?, author = ?, source = ?, url = ?, note = ?, image_url = ?, drawer = ?, tags_json = ?, date_added = ?, published = COALESCE(?, published),
        status = ?, rating = ?, rating_scale = ?, started_at = ?, completed_at = ?, last_watched_at = ?, progress_current = ?, progress_total = ?,
        progress_unit = ?, favorite_rank = ?, showcase = ?, metadata_json = ?,
        shelf_group = ?, display_order = ?, cover_override_url = ?, spine_image_url = ?, goodreads_id = ?, isbn = ?, apple_books_id = ?,
@@ -575,7 +575,7 @@ app.put("/:id", async (c) => {
       validation.data.drawer ?? null,
       mapJsonField(validation.data.tags),
       validation.data.date_added ?? null,
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       ...shelfStateParams(validation.data),
       ...shelfControlParams(validation.data),
       updatedAt,

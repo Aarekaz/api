@@ -26,6 +26,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 
@@ -47,9 +48,8 @@ apiTags.push({
 Education: \`institution\`, \`degree\`, \`field\`, the dates and \`description\`. Skills: each \`category\` with its \`items\`. \
 The website's token sees published rows only.
 
-**Published by default.** The server publishes a row unless \`published\` is false, on POST and on PUT alike: a PUT that leaves \
-out \`published\` publishes the row. Agents must create rows with \`published: false\`, and send \`published: false\` on any \
-PUT of a hidden row (or use PATCH, which changes only the fields sent). Only the owner publishes, after a two-step confirm: \
+**Hidden by default.** A new row is hidden unless \`published: true\` is sent, and a PUT without \`published\` keeps what \
+is stored. Agents create rows hidden. Only the owner publishes, after a two-step confirm: \
 show the row as it will read, get a yes, then confirm again. Editing a row that is already published changes the site within \
 seconds, so ask the same way.
 
@@ -73,7 +73,7 @@ const experienceSchemaBody = experienceSchema.extend({
   end_date: experienceSchema.shape.end_date.openapi({ description: "YYYY-MM-DD. Leave it out while current; the site shows \"Present\"" }),
   employment_type: experienceSchema.shape.employment_type.openapi({ description: "Like \"Full-time\", \"Internship\", \"Contract\"" }),
   description: experienceSchema.shape.description.openapi({ description: "What you did there, in plain words" }),
-  published: experienceSchema.shape.published.openapi({ description: "Send false. The server publishes the row unless this is false; only the owner publishes, after a two-step confirm" }),
+  published: experienceSchema.shape.published.openapi({ description: "Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm" }),
 });
 openApiRegistry.registerPath({
   method: "get",
@@ -196,7 +196,7 @@ app.post("/", async (c) => {
       validation.data.end_date ?? null,
       validation.data.employment_type ?? null,
       validation.data.description ?? null,
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       createdAt,
       createdAt
     )
@@ -217,7 +217,7 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE experience
-     SET company = ?, role = ?, location = ?, start_date = ?, end_date = ?, employment_type = ?, description = ?, published = ?, updated_at = ?
+     SET company = ?, role = ?, location = ?, start_date = ?, end_date = ?, employment_type = ?, description = ?, published = COALESCE(?, published), updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -228,7 +228,7 @@ app.put("/:id", async (c) => {
       validation.data.end_date ?? null,
       validation.data.employment_type ?? null,
       validation.data.description ?? null,
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       updatedAt,
       id
     )

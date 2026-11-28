@@ -26,6 +26,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 
@@ -48,7 +49,7 @@ const educationSchemaBody = educationSchema.extend({
   start_date: educationSchema.shape.start_date.openapi({ description: "YYYY-MM-DD. The site shows month and year" }),
   end_date: educationSchema.shape.end_date.openapi({ description: "YYYY-MM-DD, the expected end if still studying. Left out, the site shows \"Present\"" }),
   description: educationSchema.shape.description.openapi({ description: "Optional notes, in plain words" }),
-  published: educationSchema.shape.published.openapi({ description: "Send false. The server publishes the row unless this is false; only the owner publishes, after a two-step confirm" }),
+  published: educationSchema.shape.published.openapi({ description: "Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm" }),
 });
 openApiRegistry.registerPath({
   method: "get",
@@ -170,7 +171,7 @@ app.post("/", async (c) => {
       validation.data.start_date ?? null,
       validation.data.end_date ?? null,
       validation.data.description ?? null,
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       createdAt,
       createdAt
     )
@@ -191,7 +192,7 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE education
-     SET institution = ?, degree = ?, field = ?, start_date = ?, end_date = ?, description = ?, published = ?, updated_at = ?
+     SET institution = ?, degree = ?, field = ?, start_date = ?, end_date = ?, description = ?, published = COALESCE(?, published), updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -201,7 +202,7 @@ app.put("/:id", async (c) => {
       validation.data.start_date ?? null,
       validation.data.end_date ?? null,
       validation.data.description ?? null,
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       updatedAt,
       id
     )

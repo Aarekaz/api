@@ -26,6 +26,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 
@@ -41,8 +42,8 @@ apiTags.push({
   name: TAG,
   description: `The owner's gear and software, on anuragd.me/uses, grouped by \`category\`.
 
-**Public or private.** An item with \`published: true\` is on the site. \`published\` defaults to **true** when it is left \
-out, on POST and on PUT, so always send \`published: false\`. Agents add items hidden. Only the owner puts one on the \
+**Public or private.** An item with \`published: true\` is on the site. A new item is hidden unless \
+\`published: true\` is sent, and a PUT without \`published\` keeps what is stored. Agents add items hidden. Only the owner puts one on the \
 site, after a two-step confirm: show the item as it will appear, get a yes, then confirm once more.
 
 **Reading.** GET /v1/uses and GET /v1/uses/{id} return published items only; add \`include_unpublished=1\` to see hidden \
@@ -54,8 +55,7 @@ with GET /v1/uses?include_unpublished=1&search=<name>.
 
 **Uploads.** None. Items have no images.
 
-**Avoid.** PUT replaces every field, and a PUT without \`published\` publishes the item: use PATCH with only the fields \
-you change. DELETE removes the item for good.`,
+**Avoid.** PUT replaces every field but \`published\`: use PATCH with only the fields you change. DELETE removes the item for good.`,
 });
 // The request body with its field notes (usesItemSchema is also the base of the uses response, so the notes live here).
 const usesBodyDoc = describedFields(usesItemSchema, {
@@ -63,7 +63,7 @@ const usesBodyDoc = describedFields(usesItemSchema, {
   name: "The product's name, as its maker writes it",
   url: "The product's page. Optional",
   note: "A short line on what it is used for, in the owner's words",
-  published: "true puts the item on anuragd.me. Defaults to true when left out: agents always send false. Only the owner publishes",
+  published: "true puts the item on anuragd.me. Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm",
 });
 
 openApiRegistry.registerPath({
@@ -184,7 +184,7 @@ app.post("/", async (c) => {
       validation.data.name,
       validation.data.url ?? null,
       validation.data.note ?? null,
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       createdAt,
       createdAt
     )
@@ -205,7 +205,7 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE uses_items
-     SET category = ?, name = ?, url = ?, note = ?, published = ?, updated_at = ?
+     SET category = ?, name = ?, url = ?, note = ?, published = COALESCE(?, published), updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -213,7 +213,7 @@ app.put("/:id", async (c) => {
       validation.data.name,
       validation.data.url ?? null,
       validation.data.note ?? null,
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       updatedAt,
       id
     )

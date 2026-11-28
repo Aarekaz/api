@@ -29,6 +29,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 
@@ -45,7 +46,7 @@ const TAG = "Résumé"; // The guide is in routes/experience.ts.
 const skillSchemaBody = skillSchema.extend({
   category: skillSchema.shape.category.openapi({ description: "The group name, like \"Languages\". One row per category: add to an existing category's items rather than making a second row" }),
   items: skillSchema.shape.items.openapi({ description: "The skills in this category, one per item, in the order to show. PATCH and PUT replace the whole list" }),
-  published: skillSchema.shape.published.openapi({ description: "Send false. The server publishes the row unless this is false; only the owner publishes, after a two-step confirm" }),
+  published: skillSchema.shape.published.openapi({ description: "Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm" }),
 });
 openApiRegistry.registerPath({
   method: "get",
@@ -166,7 +167,7 @@ app.post("/", async (c) => {
     .bind(
       validation.data.category,
       mapJsonField(validation.data.items),
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       createdAt,
       createdAt
     )
@@ -187,13 +188,13 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE skills
-     SET category = ?, items_json = ?, published = ?, updated_at = ?
+     SET category = ?, items_json = ?, published = COALESCE(?, published), updated_at = ?
      WHERE id = ?`
   )
     .bind(
       validation.data.category,
       mapJsonField(validation.data.items),
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       updatedAt,
       id
     )

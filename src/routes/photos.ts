@@ -38,6 +38,7 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
+  keptPublished,
   publishedFlag,
 } from "../utils/query";
 import { directUpload, presign, presignedPut } from "../lib/uploads";
@@ -64,8 +65,8 @@ uploaded through POST /v1/documents/photos), never to Photography. A note's phot
 
 **Public or private.** A photo with \`published: true\` is on anuragd.me. A hidden one is private: its file is kept in the \
 private bucket and read only through GET /v1/photos/file/{name}, signed in. Publishing copies the file to the \
-public media bucket and points \`url\` there; hiding it again removes that copy. \`published\` defaults to **true** when it \
-is left out, on POST and on PUT, so always send \`published: false\`. Agents create photos hidden. Only the owner puts a \
+public media bucket and points \`url\` there; hiding it again removes that copy. A new photo is hidden unless \
+\`published: true\` is sent, and a PUT without \`published\` keeps what is stored. Agents create photos hidden. Only the owner puts a \
 photo on the site, after a two-step confirm: show the photo and its details, get a yes, then confirm once more.
 
 **Order of calls.** 1. Upload the file. 2. POST /v1/photos with \`url\` set to the upload's \`url\`, \`published: false\` \
@@ -82,7 +83,7 @@ while hidden.
 **Reading.** GET /v1/photos and GET /v1/photos/{id} return published photos only. Add \`include_unpublished=1\` to see \
 hidden ones too. The website's token may only call GET /v1/photos, without that flag, so it sees published photos only.
 
-**Avoid.** PUT replaces every field, and a PUT without \`published\` publishes the photo: use PATCH with only the fields \
+**Avoid.** PUT replaces every field but \`published\`: use PATCH with only the fields \
 you change, and leave \`published\` to the owner. DELETE removes the row for good.`,
 });
 // The request body with its field notes (photoSchema is also the base of PhotoResponse, so the notes live here).
@@ -99,7 +100,7 @@ const photoBodyDoc = describedFields(photoSchema, {
   settings: "Exposure in one line, as the app writes it: \"f/1.8 · 1/250 · ISO 100\"",
   location: "A place name, like \"Kathmandu\". Not coordinates",
   tags: "Short words for grouping",
-  published: "true puts the photo on anuragd.me. Defaults to true when left out: agents always send false. Only the owner publishes",
+  published: "true puts the photo on anuragd.me. Left out, a new row is hidden and a PUT keeps what is stored. Agents send false or leave it out. Only the owner publishes, after a two-step confirm",
 });
 // Raster images only (UPLOAD_KINDS.photo): never SVG, which is script on the media domain.
 const photoBody = {
@@ -327,7 +328,7 @@ app.post("/", async (c) => {
       validation.data.settings ?? null,
       validation.data.location ?? null,
       mapJsonField(validation.data.tags),
-      validation.data.published === false ? 0 : 1,
+      validation.data.published === true ? 1 : 0,
       createdAt,
       createdAt
     )
@@ -412,7 +413,7 @@ app.put("/:id", async (c) => {
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE photos
-     SET title = ?, description = ?, url = ?, thumb_url = ?, width = ?, height = ?, shot_at = ?, camera = ?, lens = ?, settings = ?, location = ?, tags_json = ?, published = ?, updated_at = ?
+     SET title = ?, description = ?, url = ?, thumb_url = ?, width = ?, height = ?, shot_at = ?, camera = ?, lens = ?, settings = ?, location = ?, tags_json = ?, published = COALESCE(?, published), updated_at = ?
      WHERE id = ?`
   )
     .bind(
@@ -428,7 +429,7 @@ app.put("/:id", async (c) => {
       validation.data.settings ?? null,
       validation.data.location ?? null,
       mapJsonField(validation.data.tags),
-      validation.data.published === false ? 0 : 1,
+      keptPublished(validation.data.published),
       updatedAt,
       id
     )

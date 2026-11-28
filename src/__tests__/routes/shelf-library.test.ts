@@ -43,7 +43,7 @@ async function seed(send: ReturnType<typeof setup>["send"]) {
     { type: "anime", title: "Frieren", status: "watching", progress_total: 28, progress_unit: "episode", metadata: { anilist_id: "154587" } },
   ];
   for (const item of items) {
-    const res = await send("POST", "/v1/shelf", item);
+    const res = await send("POST", "/v1/shelf", { published: true, ...item });
     expect(res.status).toBe(201);
   }
 }
@@ -96,7 +96,7 @@ describe("shelf: what the website sees stays the same", () => {
 describe("shelf: create", () => {
   it("returns the new id so the apps can log it at once", async () => {
     const { send } = setup();
-    const body = (await (await send("POST", "/v1/shelf", { type: "movie", title: "Perfect Days" })).json()) as Item;
+    const body = (await (await send("POST", "/v1/shelf", { type: "movie", title: "Perfect Days", published: true })).json()) as Item;
     expect(body).toMatchObject({ ok: true, id: 1 });
   });
 });
@@ -119,10 +119,10 @@ describe("shelf: anime statuses", () => {
   it("accepts the show statuses for anime and nothing else", async () => {
     const { send } = setup();
     for (const status of ["want_to_watch", "watching", "completed", "paused", "dropped"]) {
-      expect((await send("POST", "/v1/shelf", { type: "anime", title: "A", status })).status).toBe(201);
+      expect((await send("POST", "/v1/shelf", { type: "anime", title: "A", status, published: true })).status).toBe(201);
     }
-    expect((await send("POST", "/v1/shelf", { type: "anime", title: "A", status: "reading" })).status).toBe(400);
-    expect((await send("POST", "/v1/shelf", { type: "anime", title: "A", status: "watched" })).status).toBe(400);
+    expect((await send("POST", "/v1/shelf", { type: "anime", title: "A", status: "reading", published: true })).status).toBe(400);
+    expect((await send("POST", "/v1/shelf", { type: "anime", title: "A", status: "watched", published: true })).status).toBe(400);
   });
 
   it("checks a PATCH against the anime statuses", async () => {

@@ -191,5 +191,12 @@ export function patchAssignments(data: Record<string, unknown>, columns: Record<
   return { sets, params };
 }
 
-/** `published` as the 0/1 column: anything but an explicit false is published. */
+/** `published` as the 0/1 column: true or false from a PATCH (a PATCH only sets fields it was sent). */
 export const publishedFlag = (value: unknown) => (value === false ? 0 : 1);
+
+/**
+ * `published` for a PUT: left out keeps what is stored (bind it to
+ * `published = COALESCE(?, published)`), so replacing a hidden row never puts
+ * it on the site. A POST that leaves it out creates the row hidden.
+ */
+export const keptPublished = (value: boolean | undefined) => (value === undefined ? null : value ? 1 : 0);
