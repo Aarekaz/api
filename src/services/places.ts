@@ -232,6 +232,45 @@ export async function correctVisit(env: Env, id: number, change: VisitCorrection
   return row;
 }
 
+// MARK: Answers to guesses
+
+export const ANSWERS = ["yes", "no"] as const;
+export interface CleanAnswer {
+  place_key: string; latitude: number; longitude: number; started_at: string; ended_at: string;
+  answer: (typeof ANSWERS)[number]; evidence: string | null;
+}
+
+/** An answer from the app, or null: a place, a start before its end, yes or no. */
+export function cleanAnswer(b: Record<string, unknown>): CleanAnswer | null {
+  const lat = Number(b.latitude), lng = Number(b.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const start = typeof b.started_at === "string" && isDate(b.started_at) ? new Date(b.started_at).toISOString() : null;
+  const end = typeof b.ended_at === "string" && isDate(b.ended_at) ? new Date(b.ended_at).toISOString() : null;
+  if (!start || !end || end <= start) return null;
+  const answer = (ANSWERS as readonly unknown[]).includes(b.answer) ? (b.answer as CleanAnswer["answer"]) : null;
+  if (!answer) return null;
+  const key = typeof b.place_key === "string" && PLACE_KEY.test(b.place_key) ? b.place_key : `${lat.toFixed(3)},${lng.toFixed(3)}`;
+  return { place_key: key, latitude: lat, longitude: lng, started_at: start, ended_at: end, answer, evidence: str(b.evidence, 40) };
+}
+
+/** Every answer, oldest first. */
+export async function listAnswers(env: Env) {
+  const { results } = await env.DB.prepare("SELECT * FROM place_answers ORDER BY started_at, id").all();
+  return results;
+}
+
+/** Saves an answer; the same place and start again changes it (you changed your mind). */
+export async function setAnswer(env: Env, a: CleanAnswer, now = new Date()) {
+  const stamp = now.toISOString();
+  return env.DB.prepare(
+    `INSERT INTO place_answers (place_key, latitude, longitude, started_at, ended_at, answer, evidence, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(place_key, started_at) DO UPDATE SET answer = excluded.answer, ended_at = excluded.ended_at,
+       evidence = COALESCE(excluded.evidence, place_answers.evidence), updated_at = excluded.updated_at
+     RETURNING *`,
+  ).bind(a.place_key, a.latitude, a.longitude, a.started_at, a.ended_at, a.answer, a.evidence, stamp, stamp).first();
+}
+
 // MARK: The map
 
 /** Places, most visited first, from the visits in a year (YYYY) and/or a window (ISO times). */

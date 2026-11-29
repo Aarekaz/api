@@ -14,9 +14,9 @@ import { appErrors, cursorFrom, fail, failWith, limitFrom, list, notModified, ob
 import { dataVersion } from "../services/data-versions";
 import { derived, type DerivedSpec } from "../services/derived-cache";
 import {
-  addJourneys, addSaved, addVisits, chapters, cleanJourney, cleanSaved, cleanVisit, correctJourneyMode, correctVisit,
-  deleteSaved, flights, footprints, isDate, listJourneys, listPlaces, listSaved, listTrips, listVisits, offsetOf,
-  onThisDay, PLACE_KEY, saveNames, str, TRAVEL_MODES, updateSaved, visitDay, visitDays, visitMonths, visitSources,
+  addJourneys, addSaved, addVisits, ANSWERS, chapters, cleanAnswer, cleanJourney, cleanSaved, cleanVisit, correctJourneyMode, correctVisit,
+  deleteSaved, flights, footprints, isDate, listAnswers, listJourneys, listPlaces, listSaved, listTrips, listVisits, offsetOf,
+  onThisDay, PLACE_KEY, saveNames, setAnswer, str, TRAVEL_MODES, updateSaved, visitDay, visitDays, visitMonths, visitSources,
   visitsAt, visitYears, type CleanJourney, type CleanVisit, type JourneyInput, type VisitInput,
 } from "../services/places";
 import { isDay } from "../utils/date";
@@ -377,6 +377,39 @@ openApiRegistry.registerPath({
     spots: z.array(z.array(z.number())).openapi({ description: "[lat, lng, hours]" }),
     paths: z.array(z.object({ mode: z.string().nullable(), points: z.array(z.number()).openapi({ description: "lat, lng, lat, lng, …" }) })),
   })),
+});
+
+const when = z.string().openapi({ format: "date-time" });
+const placeAnswer = z.object({
+  id: z.number().int(),
+  place_key: z.string().openapi({ description: "The map's ~110 m key, lat,lng to 3 places" }),
+  latitude: z.number(), longitude: z.number(),
+  started_at: when, ended_at: when,
+  answer: z.enum(ANSWERS).openapi({ description: "yes: you were there (treated as recorded); no: you weren't (left unknown)" }),
+  evidence: z.string().nullable().openapi({ description: "What the guess was from: photo, asleep, bridged, held, estimate" }),
+  created_at: when, updated_at: when,
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/visits/answers",
+  tags: [TAG],
+  summary: "Your answers to the stays Places only guessed at",
+  security: authSecurity,
+  responses: structuredOkResponses(z.object({ answers: z.array(placeAnswer) })),
+});
+
+openApiRegistry.registerPath({
+  method: "put",
+  path: "/v1/visits/answers",
+  tags: [TAG],
+  summary: "Answer a guess: were you there? The same place and start again changes the answer",
+  security: authSecurity,
+  request: { body: openApiJsonRequestBody(z.object({
+    place_key: z.string().optional(), latitude: z.number(), longitude: z.number(),
+    started_at: when, ended_at: when, answer: z.enum(ANSWERS), evidence: z.string().optional(),
+  })) },
+  responses: structuredOkResponses(placeAnswer),
 });
 
 openApiRegistry.registerPath({
@@ -760,6 +793,19 @@ app.get("/chapters", (c) => derivedReply(c, "chapters", "", async () => ({ chapt
 app.get("/trips", (c) => {
   const offset = offsetOf(c.req.query("offset"));
   return derivedReply(c, "trips", `offset=${offset}`, async () => ({ trips: await listTrips(c.env, offset) }), 600);
+});
+
+// Your answers to guesses ("Were you at the Studio?"). They change no visit:
+// the app reads them and treats a yes as recorded, a no as unknown.
+
+app.get("/answers", async (c) => ok(c, { answers: await listAnswers(c.env) }));
+
+/** PUT { place_key?, latitude, longitude, started_at, ended_at, answer: yes|no, evidence? }; again for the same place and start changes it. */
+app.put("/answers", async (c) => {
+  const b = await objectBody(c).catch(() => null);
+  const a = b && cleanAnswer(b as Record<string, unknown>);
+  if (!a) return fail(c, 400, `Send latitude, longitude, started_at before ended_at, and answer (${ANSWERS.join(" or ")})`);
+  return ok(c, await setAnswer(c.env, a));
 });
 
 // Places you define: a centre and a radius (see services/chapters.ts applySaved).
