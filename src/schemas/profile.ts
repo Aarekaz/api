@@ -35,15 +35,19 @@ export const shelfConfigSchema = z.object({
     quotes: z.object({ visible: z.boolean() }).optional(),
     visuals: z.object({ visible: z.boolean() }).optional(),
     wallpapers: z.object({ visible: z.boolean() }).optional(),
+    books: z.object({ visible: z.boolean() }).optional(),
+    movies: z.object({ visible: z.boolean() }).optional(),
+    shows: z.object({ visible: z.boolean() }).optional(),
   }).optional(),
   hiddenItems: z.array(z.number()).optional(),
 });
 
+// PUT /v1/settings: a field left out keeps what is stored, null clears it.
 export const settingsSchema = z.object({
-  public_fields: z.array(z.string()).optional(),
-  theme: z.string().optional(),
-  flags: z.record(z.unknown()).optional(),
-  shelf_config: shelfConfigSchema.optional(),
+  public_fields: z.array(z.string()).nullable().optional(),
+  theme: z.string().nullable().optional(),
+  flags: z.record(z.unknown()).nullable().optional(),
+  shelf_config: shelfConfigSchema.nullable().optional(),
 });
 
 export const experienceSchema = z.object({
