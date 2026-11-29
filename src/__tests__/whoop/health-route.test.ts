@@ -139,7 +139,7 @@ const insertCompleteSourceSet = (database: SqliteDatabase) => {
       upstream_updated_at, deleted_at, synced_at, raw_json
     ) VALUES (9, 42, '2026-08-20T04:00:00.000Z', NULL, '-04:00', 'SCORED',
               12.3, 836.8, 75, 190, '2026-08-20T04:00:00.000Z',
-              '2026-08-20T11:50:00.000Z', NULL, '2026-08-20T11:51:00.000Z', '{}')
+              '2026-08-20T11:50:00.000Z', NULL, '2026-08-20T11:51:00.000Z', '{"step_count":8234}')
   `).run();
   database.prepare(`
     INSERT INTO whoop_recoveries (
@@ -546,6 +546,7 @@ describe("WHOOP health read routes", () => {
         energy_kcal_estimate: 200,
         average_heart_rate: 75,
         max_heart_rate: 190,
+        step_count: 8234,
         created_at: "2026-08-20T04:00:00.000Z",
         updated_at: "2026-08-20T11:50:00.000Z",
         synced_at: "2026-08-20T11:51:00.000Z",

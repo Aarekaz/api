@@ -176,6 +176,7 @@ export const whoopCycleReadSchema = z.object({
   energy_kcal_estimate: nullableNumberSchema,
   average_heart_rate: nullableNumberSchema,
   max_heart_rate: nullableNumberSchema,
+  step_count: nullableNumberSchema.describe("WHOOP's steps for the whole cycle (wake to wake); null when it has none."),
   created_at: dateTimeSchema,
   updated_at: dateTimeSchema,
   synced_at: dateTimeSchema,

@@ -40,6 +40,8 @@ export interface WhoopCycleReadModel {
   energy_kcal_estimate: number | null;
   average_heart_rate: number | null;
   max_heart_rate: number | null;
+  /** WHOOP's steps for the whole cycle (wake to wake); null when it has none. */
+  step_count: number | null;
   created_at: string;
   updated_at: string;
   synced_at: string;
@@ -191,6 +193,7 @@ interface CycleRow {
   kilojoules: number | null;
   average_heart_rate: number | null;
   max_heart_rate: number | null;
+  step_count: number | null;
   upstream_created_at: string;
   upstream_updated_at: string;
   synced_at: string;
@@ -316,6 +319,7 @@ const cycleReadModel = (row: CycleRow): WhoopCycleReadModel => ({
   energy_kcal_estimate: kcalEstimate(scoredValue(row.score_state, row.kilojoules)),
   average_heart_rate: scoredValue(row.score_state, row.average_heart_rate),
   max_heart_rate: scoredValue(row.score_state, row.max_heart_rate),
+  step_count: typeof row.step_count === "number" ? row.step_count : null,
   created_at: row.upstream_created_at,
   updated_at: row.upstream_updated_at,
   synced_at: row.synced_at,
@@ -508,7 +512,8 @@ export class WhoopHealthReadRepository {
     const page = await this.listRows<CycleRow>({
       table: "whoop_cycles",
       columns: `cycle_id, start_at, end_at, timezone_offset, score_state, strain,
-                kilojoules, average_heart_rate, max_heart_rate, upstream_created_at,
+                kilojoules, average_heart_rate, max_heart_rate,
+                json_extract(raw_json, '$.step_count') AS step_count, upstream_created_at,
                 upstream_updated_at, synced_at`,
       keyColumn: "cycle_id",
       timeExpression: "start_at",
