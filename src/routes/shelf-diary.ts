@@ -38,6 +38,7 @@ export function normalizeLogRow(row: JsonRecord): JsonRecord {
 function shelfKind(type: string): string {
   const normalized = type.toLowerCase();
   if (normalized === "film") return "movie";
+  if (normalized === "manga") return "book";
   if (normalized === "tv" || normalized === "series") return "show";
   return normalized;
 }
@@ -176,7 +177,7 @@ app.post("/:id/log", async (c) => {
 
   const type = String(existing.type ?? "");
   if (!DIARY_TYPES.includes(shelfKind(type))) {
-    return c.json({ error: "Only books, movies, shows and anime keep a diary" }, 400);
+    return c.json({ error: "Only books, manga, movies, shows and anime keep a diary" }, 400);
   }
 
   const status = data.status ?? statusForLog(type, data.kind);

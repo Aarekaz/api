@@ -83,23 +83,23 @@ const shelfQuerySchema = listQuerySchema.extend({
     .optional()
     .describe(
       'One type ("book", "movie", "show", "anime", "quote", ...), a comma list, or "all". ' +
-        'Without it every type except "anime" is listed, exactly as before anime existed.'
+        'Without it every type except "anime" and "manga" is listed, exactly as before they existed.'
     ),
 });
 
 const shelfDiaryQuerySchema = listQuerySchema.extend({
-  type: z.string().optional().openapi({ description: "book, movie, show or anime, or a comma list" }),
+  type: z.string().optional().openapi({ description: "book, manga, movie, show or anime, or a comma list" }),
   item_id: z.string().optional().openapi({ description: "One item's diary" }),
   kind: z.string().optional().openapi({ description: "Log kinds, comma list: started, progress, finished, paused, dropped, want, rated, note" }),
 });
 
 /**
  * Types left out of an unfiltered GET /v1/shelf. The public site reads the
- * shelf without a type and sorts items into its own sections; "anime" is new
- * and only the apps know it, so it stays out of that default list and is
+ * shelf without a type and sorts items into its own sections; "anime" and
+ * "manga" are new and only the apps know them, so it stays out of that default list and is
  * returned only when asked for (type=anime, a list naming it, or type=all).
  */
-const OPT_IN_TYPES = ["anime"];
+const OPT_IN_TYPES = ["anime", "manga"];
 
 const SHELF_TYPE_PATTERN = /^[a-z_]{1,32}$/;
 
@@ -170,7 +170,7 @@ visuals (visual) and wallpapers (wallpaper).
 \`published: true\` is sent, and a PUT without \`published\` keeps what is stored. Agents add items hidden. Only \
 the owner puts one on the site, after a two-step confirm: show the item as it will appear, get a yes, then confirm once \
 more. GET /v1/shelf and GET /v1/shelf/{id} return published items only; add \`include_unpublished=1\` to see hidden ones. \
-The website's token may only call GET /v1/shelf, without that flag. Without \`type\` it leaves out anime, so the site never \
+The website's token may only call GET /v1/shelf, without that flag. Without \`type\` it leaves out anime and manga, so the site never \
 lists anime. The diary (GET /v1/shelf/diary) is not read by the site, but a log moves the item itself (status, progress, \
 rating, dates), and a published item shows that change.
 
@@ -193,7 +193,7 @@ told you about. DELETE removes the item and its diary for good.`,
 // The request bodies with their field notes. shelfItemBaseSchema is also the base of the shelf
 // response, so the notes are on doc-only copies used here and nowhere else.
 const shelfFieldDocs = {
-  type: "book, movie, show or anime (tracked, with a diary); quote, article, visual or wallpaper (the site's collections)",
+  type: "book, manga, movie, show or anime (tracked, with a diary); quote, article, visual or wallpaper (the site's collections)",
   title: "The work's title. Not needed for a quote",
   quote: "For a quote: the words",
   author: "Book author, or who said the quote",

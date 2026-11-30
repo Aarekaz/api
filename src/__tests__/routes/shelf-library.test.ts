@@ -93,6 +93,22 @@ describe("shelf: what the website sees stays the same", () => {
   });
 });
 
+describe("shelf: manga", () => {
+  it("reads like a book, keeps a diary, and stays off the site's default list", async () => {
+    const { call, send } = setup();
+    await seed(send);
+    const res = await send("POST", "/v1/shelf", { type: "manga", title: "Vagabond", status: "reading", progress_unit: "page", published: true });
+    expect(res.status).toBe(201);
+    const { id } = (await res.json()) as { id: number };
+    expect((await send("POST", `/v1/shelf/${id}/log`, { kind: "finished" })).status).toBeLessThan(300);
+    const [manga] = (await (await call("/v1/shelf?type=manga")).json()) as Item[];
+    expect(manga).toMatchObject({ title: "Vagabond", status: "completed" });
+    const list = (await (await call("/v1/shelf?limit=1000&offset=0")).json()) as Item[];
+    expect(list.some((item) => item.type === "manga")).toBe(false);
+    expect((await send("POST", "/v1/shelf", { type: "manga", title: "Bad", status: "watching" })).status).toBe(400);
+  });
+});
+
 describe("shelf: create", () => {
   it("returns the new id so the apps can log it at once", async () => {
     const { send } = setup();

@@ -106,8 +106,8 @@ export const SHOW_SHELF_STATUSES = [
 // dropped), spelled with the show statuses the site already knows.
 export const ANIME_SHELF_STATUSES = SHOW_SHELF_STATUSES;
 
-/** Types the Library tracks. "anime" is app-only for now (see routes/shelf.ts). */
-export const SHELF_MEDIA_TYPES = ["book", "movie", "show", "anime"] as const;
+/** Types the Library tracks. "anime" and "manga" are app-only for now (see routes/shelf.ts). */
+export const SHELF_MEDIA_TYPES = ["book", "manga", "movie", "show", "anime"] as const;
 
 export const SHELF_STATUSES = [
   "library",
@@ -126,7 +126,8 @@ const shelfStatusSchema = z.enum(SHELF_STATUSES);
 
 function shelfKindForType(type: string) {
   const normalized = type.toLowerCase();
-  if (normalized === "book") return "book";
+  // Manga reads like a book: pages (or chapters), the same shelves.
+  if (normalized === "book" || normalized === "manga") return "book";
   if (normalized === "movie" || normalized === "film") return "movie";
   if (normalized === "show" || normalized === "tv" || normalized === "series") return "show";
   if (normalized === "anime") return "anime";
