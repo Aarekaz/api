@@ -23,6 +23,10 @@ export const UPLOAD_LIMITS = {
   // A recipe's photo: a camera shot of the dish, or a picture saved from a post.
   recipeDirect: 15 * MIB,
   recipePresigned: 50 * MIB,
+  // A project's pictures and its short film. The apps send straight to the API
+  // (no proxy in the way), so one cap for both, just under the 100 MB body limit.
+  projectDirect: 95 * MIB,
+  projectPresigned: 95 * MIB,
 } as const;
 
 /**
@@ -31,7 +35,10 @@ export const UPLOAD_LIMITS = {
  */
 export const RASTER_IMAGE_TYPES = ["image/jpeg", "image/png", "image/heic", "image/heif", "image/webp", "image/gif", "image/avif"] as const;
 
-export type UploadKind = "photo" | "blog" | "recipe";
+/** Films a browser plays and never runs as a page. */
+export const VIDEO_TYPES = ["video/mp4", "video/quicktime"] as const;
+
+export type UploadKind = "photo" | "blog" | "recipe" | "project";
 
 /** What each kind of upload may store, and where. */
 export const UPLOAD_KINDS: Record<UploadKind, {
@@ -49,6 +56,8 @@ export const UPLOAD_KINDS: Record<UploadKind, {
   blog: { route: "/v1/blog-images", prefix: "blog/", types: ["image/png", "image/jpeg", "image/webp"], defaultType: "image/png", directMax: UPLOAD_LIMITS.blogDirect, presignedMax: UPLOAD_LIMITS.blogPresigned },
   // Recipe photos answer in the recipes route's own shape (routes/recipes.ts); only the rules are shared.
   recipe: { route: "/v1/recipes", prefix: "recipes/", types: RASTER_IMAGE_TYPES, defaultType: "image/jpeg", directMax: UPLOAD_LIMITS.recipeDirect, presignedMax: UPLOAD_LIMITS.recipePresigned },
+  // A project's cover, gallery and video (routes/project-media.ts); the project row holds the urls.
+  project: { route: "/v1/project-media", prefix: "projects/", types: [...RASTER_IMAGE_TYPES, ...VIDEO_TYPES], defaultType: "image/jpeg", directMax: UPLOAD_LIMITS.projectDirect, presignedMax: UPLOAD_LIMITS.projectPresigned },
 };
 
 /** A Content-Type header as one of `allowed` (parameters dropped, lower case, image/jpg read as image/jpeg), or null. */

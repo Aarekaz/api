@@ -25,6 +25,7 @@ import educationRoute from "./routes/education";
 import skillsRoute from "./routes/skills";
 import photosRoute from "./routes/photos";
 import blogImagesRoute from "./routes/blog-images";
+import projectMediaRoute from "./routes/project-media";
 import statusRoute from "./routes/status";
 import wakatimeRoute from "./routes/wakatime";
 import githubRoute from "./routes/github";
@@ -73,6 +74,7 @@ app.use("*", requestLogger);
 const PRESIGNED_UPLOAD_PATHS = [
   "/v1/photos/upload-presigned",
   "/v1/blog-images/upload-presigned",
+  "/v1/project-media/upload-presigned",
 ];
 for (const path of PRESIGNED_UPLOAD_PATHS) {
   app.use(path, async (c, next) => {
@@ -180,6 +182,7 @@ app.route("/v1/education", educationRoute);
 app.route("/v1/skills", skillsRoute);
 app.route("/v1/photos", photosRoute);
 app.route("/v1/blog-images", blogImagesRoute);
+app.route("/v1/project-media", projectMediaRoute);
 app.route("/v1/status", statusRoute);
 app.route("/v1/wakatime", wakatimeRoute);
 app.route("/v1/github", githubRoute);

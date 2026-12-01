@@ -132,6 +132,33 @@ export const projectResponseSchema = openApiRegistry.register(
 );
 export const projectsResponseSchema = z.array(projectResponseSchema);
 
+// Inline (not registered): a nullable $ref would be OpenAPI 3.0 `nullable` without a type.
+const projectImageResponseSchema = z.object({
+  url: z.string(),
+  key: nullableStringSchema,
+  alt: nullableStringSchema,
+});
+
+const projectVideoResponseSchema = z.object({
+  url: z.string(),
+  key: nullableStringSchema,
+  poster: nullableStringSchema,
+});
+
+/**
+ * One project with its media (GET /v1/projects/{id}). The list, which the
+ * website reads, stays ProjectResponse with no media.
+ */
+export const projectDetailResponseSchema = openApiRegistry.register(
+  "ProjectDetailResponse",
+  z.object({
+    ...projectResponseSchema.shape,
+    cover: projectImageResponseSchema.nullable(),
+    gallery: z.array(projectImageResponseSchema),
+    video: projectVideoResponseSchema.nullable(),
+  })
+);
+
 export const postResponseSchema = openApiRegistry.register(
   "PostResponse",
   postSchema.extend({

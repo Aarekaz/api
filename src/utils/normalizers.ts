@@ -56,8 +56,13 @@ function parseProjectListings(value: unknown): ProjectListing[] {
   });
 }
 
+/**
+ * A project as the list (and so the website) has always had it. The media
+ * columns are left out here so that body never changes; normalizeProjectDetail
+ * adds them.
+ */
 export function normalizeProject(row: JsonRecord): JsonRecord {
-  const { links_json, tags_json, listings_json, featured, highlight, ...rest } = row;
+  const { links_json, tags_json, listings_json, featured, highlight, cover_json, gallery_json, video_json, ...rest } = row;
   return {
     ...rest,
     links: parseStoredJson(links_json),
@@ -65,6 +70,31 @@ export function normalizeProject(row: JsonRecord): JsonRecord {
     featured: featured == null ? false : Boolean(featured),
     highlight: typeof highlight === "string" && highlight.length > 0 ? highlight : null,
     listings: parseProjectListings(listings_json),
+  };
+}
+
+const text = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
+
+type ProjectImage = { url: string; key: string | null; alt: string | null };
+type ProjectVideo = { url: string; key: string | null; poster: string | null };
+
+function projectImage(value: unknown): ProjectImage | null {
+  if (!value || typeof value !== "object") return null;
+  const item = value as JsonRecord;
+  const url = text(item.url);
+  return url ? { url, key: text(item.key), alt: text(item.alt) } : null;
+}
+
+/** A project with its cover, gallery and video (empty when the columns are NULL or not there yet). */
+export function normalizeProjectDetail(row: JsonRecord): JsonRecord {
+  const gallery = parseStoredJson(row.gallery_json);
+  const video = parseStoredJson(row.video_json) as JsonRecord | null;
+  const videoUrl = video && typeof video === "object" ? text(video.url) : null;
+  return {
+    ...normalizeProject(row),
+    cover: projectImage(parseStoredJson(row.cover_json)),
+    gallery: Array.isArray(gallery) ? gallery.map(projectImage).filter((item): item is ProjectImage => item !== null) : [],
+    video: videoUrl && video ? ({ url: videoUrl, key: text(video.key), poster: text(video.poster) } satisfies ProjectVideo) : null,
   };
 }
 

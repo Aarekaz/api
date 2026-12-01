@@ -9,6 +9,7 @@ import { isSitePath, isSiteRead } from "../lib/site-reads";
 const AUTH_SKIP_PATHS = [
   "/v1/photos/upload-presigned",
   "/v1/blog-images/upload-presigned",
+  "/v1/project-media/upload-presigned",
   "/v1/crowd",
 ];
 

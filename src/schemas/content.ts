@@ -59,6 +59,45 @@ export const projectSchema = z.object({
   listings: projectListingsSchema.optional(),
 });
 
+export const PROJECT_GALLERY_MAX = 24;
+const PROJECT_MEDIA_URL_MAX_LENGTH = 1000;
+const PROJECT_MEDIA_KEY_MAX_LENGTH = 300;
+const PROJECT_MEDIA_ALT_MAX_LENGTH = 300;
+
+const projectMediaUrl = z
+  .string()
+  .max(PROJECT_MEDIA_URL_MAX_LENGTH)
+  .url()
+  .refine(isHttpsUrl, { message: "URL must use https" });
+const projectMediaKey = z.string().min(1).max(PROJECT_MEDIA_KEY_MAX_LENGTH).nullable().optional();
+
+/** One picture of a project: its public url, the R2 key when it was uploaded here, and what it shows. */
+export const projectImageSchema = z.object({
+  url: projectMediaUrl,
+  key: projectMediaKey,
+  alt: z.string().trim().max(PROJECT_MEDIA_ALT_MAX_LENGTH).nullable().optional(),
+});
+
+/** A project's film: the video's url and the still shown before it plays. */
+export const projectVideoSchema = z.object({
+  url: projectMediaUrl,
+  key: projectMediaKey,
+  poster: projectMediaUrl.nullable().optional(),
+});
+
+/**
+ * The media a project write may carry: null clears one, left out keeps what is
+ * stored (a PUT too). Kept out of projectSchema, which is the base of
+ * ProjectResponse, the shape the website reads.
+ */
+export const projectMediaFields = {
+  cover: projectImageSchema.nullable().optional(),
+  gallery: z.array(projectImageSchema).max(PROJECT_GALLERY_MAX).nullable().optional(),
+  video: projectVideoSchema.nullable().optional(),
+};
+
+export const projectWriteSchema = projectSchema.extend(projectMediaFields);
+
 export const postSchema = z.object({
   slug: z.string().min(1),
   title: z.string().min(1),

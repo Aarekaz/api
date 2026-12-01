@@ -5,9 +5,9 @@ import type { JsonRecord } from "../types/common";
 import { nowIso } from "../utils/date";
 import { mapJsonField } from "../utils/json";
 import { readBody, idParam, badId, notFound } from "../lib/site-http";
-import { normalizeProject } from "../utils/normalizers";
-import { describedFields, projectSchema } from "../schemas/content";
-import { projectResponseSchema, projectsResponseSchema } from "../schemas/responses";
+import { normalizeProject, normalizeProjectDetail } from "../utils/normalizers";
+import { describedFields, projectWriteSchema, PROJECT_GALLERY_MAX } from "../schemas/content";
+import { projectDetailResponseSchema, projectsResponseSchema } from "../schemas/responses";
 import { listQuerySchema } from "../schemas/common";
 import {
   openApiRegistry,
@@ -40,7 +40,29 @@ function highlightValue(value: string | null | undefined): string | null {
   return value ? value : null;
 }
 
-const projectPatchSchema = projectSchema.partial().refine((data) => Object.keys(data).length > 0, {
+/** A media field as its column: null (or left out of an INSERT) is NULL, anything else its JSON. */
+function mediaJson(value: unknown): string | null {
+  return value == null ? null : JSON.stringify(value);
+}
+
+const MEDIA_COLUMNS = { cover: "cover_json", gallery: "gallery_json", video: "video_json" } as const;
+
+/**
+ * The media fields a write was sent, as columns and values. Only those sent: a
+ * write without them never needs the media columns (or the migration that added them).
+ */
+function mediaAssignments(data: Record<string, unknown>) {
+  const columns: string[] = [];
+  const values: (string | null)[] = [];
+  for (const [field, column] of Object.entries(MEDIA_COLUMNS)) {
+    if (!Object.prototype.hasOwnProperty.call(data, field)) continue;
+    columns.push(column);
+    values.push(mediaJson(data[field]));
+  }
+  return { columns, values };
+}
+
+const projectPatchSchema = projectWriteSchema.partial().refine((data) => Object.keys(data).length > 0, {
   message: "At least one field must be provided",
 });
 
@@ -61,14 +83,19 @@ see hidden ones. The website's token may only call GET /v1/projects, without tha
 **Order of calls.** 1. Check it isn't already there: GET /v1/projects?include_unpublished=1&search=<title>. 2. POST \
 /v1/projects with \`published: false\`. The reply has no id: find it with GET /v1/projects?include_unpublished=1&sort=-created_at.
 
-**Uploads.** None. Projects have no images here.
+**Media.** A project may have a \`cover\` picture, a \`gallery\` (up to ${PROJECT_GALLERY_MAX} pictures, in order) and a \
+\`video\` with a \`poster\` still. Upload each file to POST /v1/project-media/upload (or presign for a large one), then \
+PATCH the project with the \`url\` and \`key\` it returns. Only GET /v1/projects/{id} returns them; the list leaves them out.
 
-**Avoid.** PUT replaces every field but \`published\` (it resets \`featured\`, \
+**Avoid.** PUT replaces every field but \`published\` and the media (it resets \`featured\`, \
 \`sort_order\` and \`listings\`): use PATCH with only the fields you change. Don't write \`highlight\` yourself. DELETE \
 removes the project for good.`,
 });
 // The request body with its field notes (projectSchema is also the base of ProjectResponse, so the notes live here).
-const projectBodyDoc = describedFields(projectSchema, {
+const projectBodyDoc = describedFields(projectWriteSchema, {
+  cover: "The main picture: { url, key, alt }. url is https (an upload's url); alt says what it shows. null removes it",
+  gallery: `More pictures, in the order shown, up to ${PROJECT_GALLERY_MAX}: [{ url, key, alt }]. null or [] empties it`,
+  video: "A short film of the project: { url, key, poster }. poster is a still (https) shown before it plays. null removes it",
   title: "The project's name",
   description: "What it is and does, in a sentence or two. Plain, no claims",
   links: "Full URLs. The site shows a GitHub link as the code link and the first other link as the demo",
@@ -98,8 +125,9 @@ openApiRegistry.registerPath({
   path: "/v1/projects/{id}",
   tags: [TAG],
   summary: "Get project",
+  description: "One project, with its cover, gallery and video (empty until set).",
   security: authSecurity,
-  responses: okResponses(projectResponseSchema),
+  responses: okResponses(projectDetailResponseSchema),
 });
 
 openApiRegistry.registerPath({
@@ -224,19 +252,20 @@ app.get("/:id", async (c) => {
     return notFound(c, "Project");
   }
 
-  return c.json(normalizeProject(row.results[0] as JsonRecord));
+  return c.json(normalizeProjectDetail(row.results[0] as JsonRecord));
 });
 
 app.post("/", async (c) => {
-  const validation = await readBody(c, projectSchema);
+  const validation = await readBody(c, projectWriteSchema);
   if (!validation.ok) {
     return validation.response;
   }
 
+  const media = mediaAssignments(validation.data);
   const createdAt = nowIso();
   await c.env.DB.prepare(
-    `INSERT INTO projects (title, description, links_json, tags_json, status, sort_order, published, featured, highlight, listings_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO projects (title, description, links_json, tags_json, status, sort_order, published, featured, highlight, listings_json, created_at, updated_at${media.columns.map((column) => `, ${column}`).join("")})
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${", ?".repeat(media.columns.length)})`
   )
     .bind(
       validation.data.title,
@@ -250,7 +279,8 @@ app.post("/", async (c) => {
       highlightValue(validation.data.highlight),
       mapJsonField(validation.data.listings),
       createdAt,
-      createdAt
+      createdAt,
+      ...media.values
     )
     .run();
 
@@ -261,15 +291,17 @@ app.put("/:id", async (c) => {
   const id = idParam(c);
   if (!id) return badId(c);
 
-  const validation = await readBody(c, projectSchema);
+  const validation = await readBody(c, projectWriteSchema);
   if (!validation.ok) {
     return validation.response;
   }
 
+  // Media left out of a PUT stays as stored, like published: an older client's PUT never wipes it.
+  const media = mediaAssignments(validation.data);
   const updatedAt = nowIso();
   const result = await c.env.DB.prepare(
     `UPDATE projects
-     SET title = ?, description = ?, links_json = ?, tags_json = ?, status = ?, sort_order = ?, published = COALESCE(?, published), featured = ?, highlight = ?, listings_json = ?, updated_at = ?
+     SET title = ?, description = ?, links_json = ?, tags_json = ?, status = ?, sort_order = ?, published = COALESCE(?, published), featured = ?, highlight = ?, listings_json = ?, updated_at = ?${media.columns.map((column) => `, ${column} = ?`).join("")}
      WHERE id = ?`
   )
     .bind(
@@ -284,6 +316,7 @@ app.put("/:id", async (c) => {
       highlightValue(validation.data.highlight),
       mapJsonField(validation.data.listings),
       updatedAt,
+      ...media.values,
       id
     )
     .run();
@@ -315,6 +348,9 @@ app.patch("/:id", async (c) => {
     featured: { to: (value) => value === true ? 1 : 0 },
     highlight: { to: (value) => highlightValue(value) },
     listings: { column: "listings_json", to: mapJsonField },
+    cover: { column: MEDIA_COLUMNS.cover, to: mediaJson },
+    gallery: { column: MEDIA_COLUMNS.gallery, to: mediaJson },
+    video: { column: MEDIA_COLUMNS.video, to: mediaJson },
   });
 
   const updatedAt = nowIso();

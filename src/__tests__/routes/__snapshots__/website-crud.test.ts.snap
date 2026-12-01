@@ -1247,12 +1247,12 @@ exports[`projects (website CRUD characterisation) > creates, reads, replaces, pa
     "type": "application/json",
   },
   "afterPatch": {
-    "body": "{"id":1,"title":"Thing 2","description":"Changed","status":null,"created_at":"2026-11-20T12:00:00.000Z","updated_at":"2026-11-20T12:00:00.000Z","sort_order":0,"published":1,"links":null,"tags":["c"],"featured":true,"highlight":null,"listings":[]}",
+    "body": "{"id":1,"title":"Thing 2","description":"Changed","status":null,"created_at":"2026-11-20T12:00:00.000Z","updated_at":"2026-11-20T12:00:00.000Z","sort_order":0,"published":1,"links":null,"tags":["c"],"featured":true,"highlight":null,"listings":[],"cover":null,"gallery":[],"video":null}",
     "status": 200,
     "type": "application/json",
   },
   "afterReplace": {
-    "body": "{"id":1,"title":"Thing 2","description":null,"status":null,"created_at":"2026-11-20T12:00:00.000Z","updated_at":"2026-11-20T12:00:00.000Z","sort_order":0,"published":0,"links":null,"tags":["c"],"featured":true,"highlight":"Best","listings":[]}",
+    "body": "{"id":1,"title":"Thing 2","description":null,"status":null,"created_at":"2026-11-20T12:00:00.000Z","updated_at":"2026-11-20T12:00:00.000Z","sort_order":0,"published":0,"links":null,"tags":["c"],"featured":true,"highlight":"Best","listings":[],"cover":null,"gallery":[],"video":null}",
     "status": 200,
     "type": "application/json",
   },
@@ -1267,7 +1267,7 @@ exports[`projects (website CRUD characterisation) > creates, reads, replaces, pa
     "type": "application/json",
   },
   "get": {
-    "body": "{"id":1,"title":"Thing","description":"A thing","status":null,"created_at":"2026-11-20T12:00:00.000Z","updated_at":"2026-11-20T12:00:00.000Z","sort_order":2,"published":1,"links":["https://example.com"],"tags":["a","b"],"featured":false,"highlight":null,"listings":[]}",
+    "body": "{"id":1,"title":"Thing","description":"A thing","status":null,"created_at":"2026-11-20T12:00:00.000Z","updated_at":"2026-11-20T12:00:00.000Z","sort_order":2,"published":1,"links":["https://example.com"],"tags":["a","b"],"featured":false,"highlight":null,"listings":[],"cover":null,"gallery":[],"video":null}",
     "status": 200,
     "type": "application/json",
   },
