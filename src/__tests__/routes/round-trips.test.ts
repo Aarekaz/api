@@ -62,7 +62,7 @@ describe("one round trip", () => {
     d1.db.prepare("INSERT INTO training_sets (day, exercise, set_number, reps, done_at) VALUES ('2026-11-24', 'Bench', 1, 6, ?)").run(now);
     const body = await (await trainingRoute.request("/day?day=2026-11-24", {}, env)).json() as { sets: Array<{ reps: number }>; last: Array<{ reps: number; day: string }> };
     expect(body.sets.map((s) => s.reps)).toEqual([6]);
-    expect(body.last).toEqual([{ exercise: "Bench", day: "2026-11-20", set_number: 1, reps: 5, weight: null, unit: null }]);
+    expect(body.last).toEqual([{ exercise: "Bench", day: "2026-11-20", set_number: 1, reps: 5, weight: null, unit: null, rpe: null }]);
     expect(calls).toEqual({ batch: 1, single: 0 });
   });
 

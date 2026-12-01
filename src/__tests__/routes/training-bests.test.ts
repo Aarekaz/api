@@ -7,7 +7,7 @@ import trainingRoute from "../../routes/training";
 type Set = { day: string; exercise: string; set_number: number; reps: number | null; weight: number | null; unit: string | null };
 
 function setup(sets: Set[]) {
-  const { db, DB, queries } = testD1({ migrations: ["0031_training"] });
+  const { db, DB, queries } = testD1({ migrations: ["0031_training", "0063_training_set_rpe"] });
   const insert = db.prepare("INSERT INTO training_sets (day, exercise, set_number, reps, weight, unit, done_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
   for (const s of sets) insert.run(s.day, s.exercise, s.set_number, s.reps, s.weight, s.unit, `${s.day}T12:00:00Z`);
   const root = new Hono<{ Bindings: Env }>();

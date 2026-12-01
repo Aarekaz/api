@@ -53,7 +53,25 @@ const SetBody = z.object({
   reps: number,
   weight: number,
   unit: text(8),
+  rpe: z.unknown().transform(cleanRpe),
+  done_at: z.unknown().transform(cleanDoneAt),
 });
+
+/** RPE 1–10, to the nearest half; anything else is dropped. */
+export function cleanRpe(v: unknown): number | null {
+  const n = num(v);
+  return n === null ? null : Math.min(Math.max(Math.round(n * 2) / 2, 1), 10);
+}
+
+/**
+ * An edit's original time, so a corrected set keeps its place in the day (and
+ * the day its start and end); anything else is null, and the set is stamped now.
+ */
+export function cleanDoneAt(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > 40) return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
 
 export function cleanExercises(list: unknown): Exercise[] {
   if (!Array.isArray(list)) return [];
@@ -170,7 +188,8 @@ short id, like \`legs\`. DELETE archives a routine; its sets stay, and a PUT to 
 **Sets.** POST /v1/training/sets ticks one set. A day, exercise name and \`set_number\` make one set, so posting the same three \
 again updates it. Use the exercise name exactly as the routine writes it: the previous time (GET /v1/training/day) and bests \
 (GET /v1/training/bests) are matched by that name. \`day\` is the phone's local date, not the UTC date. \
-DELETE /v1/training/sets with the same three unticks it.
+DELETE /v1/training/sets with the same three unticks it. \`rpe\` (1–10) is how hard the set felt, when given. Correcting an earlier \
+set, send its \`done_at\` too so it keeps its time. GET /v1/training/sets lists every set since a day, for trends.
 
 **Bodies are forgiving.** A field of the wrong type is dropped and numbers are clamped (sets 1–20, reps 1–200, rest 0–900 s) \
 instead of failing, so check the routine that comes back.
@@ -212,6 +231,7 @@ const setRowSchema = z.object({
   reps: z.number().int().nullable(),
   weight: z.number().nullable(),
   unit: z.string().nullable(),
+  rpe: z.number().nullable().openapi({ description: "How hard it felt, 1–10 (10: nothing left); null when not given" }),
   done_at: dateTimeSchema,
 });
 
@@ -303,9 +323,29 @@ openApiRegistry.registerPath({
       reps: z.number().nullable().optional().openapi({ description: "Reps done (or seconds held, for a hold)" }),
       weight: z.number().nullable().optional().openapi({ description: "In `unit`; leave it out for a bodyweight move" }),
       unit: z.string().max(8).nullable().optional().openapi({ description: "\"kg\" or \"lb\"" }),
+      rpe: z.number().min(1).max(10).nullable().optional().openapi({ description: "How hard it felt, 1–10 (rounded to a half); left out or null for none" }),
+      done_at: dateTimeSchema.nullable().optional().openapi({
+        description: "When the set was done. Only for correcting an earlier set, so it keeps its time; left out, the set is stamped now",
+      }),
     })),
   },
   responses: structuredOkResponses(okSchema),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/training/sets",
+  tags: [TAG],
+  summary: "List ticked sets, oldest first",
+  description: "Every set since a day, for trends (estimated 1RM, weekly volume); optionally one exercise only.",
+  security: authSecurity,
+  request: {
+    query: z.object({
+      since: day.optional().openapi({ description: "First day to include; default 365 days ago" }),
+      exercise: z.string().max(120).optional().openapi({ description: "Only this exercise, by its exact name" }),
+    }),
+  },
+  responses: structuredOkResponses(z.object({ ...pageFields(setRowSchema) })),
 });
 
 openApiRegistry.registerPath({
@@ -341,6 +381,7 @@ openApiRegistry.registerPath({
       reps: z.number().int().nullable(),
       weight: z.number().nullable(),
       unit: z.string().nullable(),
+      rpe: z.number().nullable(),
     })),
   })),
 });
@@ -458,16 +499,27 @@ app.delete("/routines/:id", async (c) => {
   return c.json({ ok: true });
 });
 
-/** Tick a set off (or update it). { routine_id, day, exercise, set_number, reps, weight, unit } */
+/** Tick a set off (or update it). { routine_id, day, exercise, set_number, reps, weight, unit, rpe?, done_at? } */
 app.post("/sets", async (c) => {
   const parsed = await parseJsonAs(c.req.raw, SetBody);
   if (!parsed.success) return fail(c, 400, "Send day, exercise and set_number");
   const { exercise, set_number: set, ...b } = parsed.data;
   await c.env.DB.prepare(
-    `INSERT INTO training_sets (routine_id, day, exercise, set_number, reps, weight, unit, done_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(day, exercise, set_number) DO UPDATE SET routine_id = COALESCE(excluded.routine_id, training_sets.routine_id), reps = excluded.reps, weight = excluded.weight, unit = excluded.unit, done_at = excluded.done_at`,
-  ).bind(b.routine_id, b.day, exercise, Math.round(set), b.reps, b.weight, b.unit, new Date().toISOString()).run();
+    `INSERT INTO training_sets (routine_id, day, exercise, set_number, reps, weight, unit, rpe, done_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(day, exercise, set_number) DO UPDATE SET routine_id = COALESCE(excluded.routine_id, training_sets.routine_id), reps = excluded.reps, weight = excluded.weight, unit = excluded.unit, rpe = excluded.rpe, done_at = excluded.done_at`,
+  ).bind(b.routine_id, b.day, exercise, Math.round(set), b.reps, b.weight, b.unit, b.rpe, b.done_at ?? new Date().toISOString()).run();
   return c.json({ ok: true });
+});
+
+/** Every set since a day, oldest first, for trends (estimated 1RM, weekly volume). ?since=&exercise= */
+app.get("/sets", async (c) => {
+  const since = c.req.query("since") ?? new Date(Date.now() - 365 * 86_400_000).toISOString().slice(0, 10);
+  if (!isDay(since)) return fail(c, 400, "since must look like 2026-11-24");
+  const exercise = c.req.query("exercise") || null;
+  const { results } = await c.env.DB.prepare(
+    "SELECT * FROM training_sets WHERE day >= ?1 AND (?2 IS NULL OR exercise = ?2) ORDER BY day, exercise, set_number LIMIT 20000",
+  ).bind(since, exercise).all();
+  return list(c, results ?? [], null);
 });
 
 /** Untick a set. ?day=&exercise=&set_number= (only that one row) */
@@ -485,7 +537,7 @@ app.get("/day", async (c) => {
   const [sets, last] = await c.env.DB.batch([
     c.env.DB.prepare("SELECT * FROM training_sets WHERE day = ? ORDER BY exercise, set_number").bind(day),
     c.env.DB.prepare(
-      `SELECT s.exercise, s.day, s.set_number, s.reps, s.weight, s.unit FROM training_sets AS s
+      `SELECT s.exercise, s.day, s.set_number, s.reps, s.weight, s.unit, s.rpe FROM training_sets AS s
        JOIN (SELECT exercise, MAX(day) AS day FROM training_sets WHERE day < ? GROUP BY exercise) AS l
          ON l.exercise = s.exercise AND l.day = s.day ORDER BY s.exercise, s.set_number`,
     ).bind(day),
