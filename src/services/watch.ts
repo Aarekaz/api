@@ -315,6 +315,7 @@ function shapeItem(row: ItemRow, watches: WatchRow[]) {
     seasons: seasons.map((season) => ({ number: season.season_number, episodes: season.episode_count, air_date: season.air_date ?? null })),
     progress: isFilm ? null : progressOf(seasons, nextToAir, watches),
     next_air: nextToAir,
+    release_date: row.release_date ?? null,
   };
 }
 
