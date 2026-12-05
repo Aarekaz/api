@@ -25,10 +25,20 @@ const Color = z.string().trim().max(20);
 const NoteField = z.string().max(5_000).nullish().openapi({ description: "Your note on the passage; null clears it" });
 const ColorField = Color.nullish().openapi({ description: "yellow, orange, green or blue (what the apps show)" });
 
+const LocatorField = z.unknown().openapi({
+  description: "Where it is in a book, as JSON the app writes: an EPUB CFI or Readium-style locator, or a PDF's {page, rects}. "
+    + "Kept as sent and answered back as sent; null clears it",
+});
+const KindField = z.enum(["highlight", "note", "bookmark"]).nullish().openapi({
+  description: "What the mark is: highlight (default), note or bookmark. Answered as highlight_kind",
+});
+
 const CreateHighlight = z.object({
-  document_id: z.string().trim().min(1).max(64).openapi({ description: "The document it is in: a saved link's id, or any note's" }),
-  text: z.string().max(5_000).refine((t) => t.trim().length > 0, "text is required").openapi({
-    description: "The passage exactly as it reads in the article",
+  document_id: z.string().trim().min(1).max(64).openapi({
+    description: "The document it is in: a saved link's id, or any note's; for a book, book:<book id>",
+  }),
+  text: z.string().max(5_000).optional().openapi({
+    description: "The passage exactly as it reads in the article or book (a bookmark may leave it out)",
   }),
   prefix: z.string().max(200).nullish().openapi({
     description: "A few words just before the passage, so the app can find it again (a PDF's app writes its own pdf:… anchor here)",
@@ -36,11 +46,23 @@ const CreateHighlight = z.object({
   suffix: z.string().max(200).nullish().openapi({ description: "A few words just after the passage" }),
   note: NoteField,
   color: ColorField,
+  locator: LocatorField,
+  kind: KindField,
+  created_at: z.string().datetime({ offset: true }).optional().openapi({
+    description: "When it was made, for imports from another reader (default now)",
+  }),
+}).superRefine((h, ctx) => {
+  // A bookmark may have no passage; anything else needs one (the messages are the ones articles always had).
+  if (h.kind === "bookmark") return;
+  if (h.text === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["text"], message: "Required" });
+  else if (!h.text.trim()) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["text"], message: "text is required" });
 });
 
 const UpdateHighlight = z.object({
   note: NoteField,
   color: ColorField,
+  locator: LocatorField,
+  kind: KindField,
 });
 
 // OpenAPI registrations
@@ -56,7 +78,9 @@ const highlightSchema = z.object({
   updated_at: z.string(),
   // From the document the passage belongs to.
   title: z.string().optional(),
-  kind: documentKindSchema.optional(),
+  kind: z.union([documentKindSchema, z.literal("book")]).optional().openapi({ description: "The kind of document it is in; book for a book" }),
+  locator: z.object({}).passthrough().nullable().optional().openapi({ description: "Where it is in a book, as the app wrote it; null for an article's" }),
+  highlight_kind: z.enum(["highlight", "note", "bookmark"]).optional().openapi({ description: "The mark's own kind (sent as kind)" }),
   url: z.string().nullable().optional().openapi({ description: "Set when the document is a saved link" }),
   site: z.string().nullable().optional(),
 });
@@ -94,7 +118,7 @@ openApiRegistry.registerPath({
   method: "patch",
   path: "/v1/highlights/{id}",
   tags: ["Reading"],
-  summary: "Update a highlight's note or color",
+  summary: "Update a highlight's note, color, locator or kind",
   description: "Only the fields sent change; null clears.",
   security: authSecurity,
   request: { params: idParams, body: openApiJsonRequestBody(UpdateHighlight) },

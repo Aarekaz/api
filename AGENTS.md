@@ -148,6 +148,15 @@ and Spotify integrations, app sign-in) use `src/lib/http.ts`:
   titles per tick, outside `refresh_health` so `/v1/status` doesn't change.
   Logging moves the shelf item and writes the diary's milestones; imports pass
   `update_item: false`. TV Time history: `scripts/import-tv-time-watches.mjs`.
+- Books (`routes/books.ts`, `services/books.ts`, 0064; contract in
+  `docs/books-api.md`): EPUBs and PDFs in `R2_PRIVATE` under `books/` (covers
+  `books/covers/`), never the public bucket, never a website route. Uploads are
+  R2 multipart through the Worker (16 MiB parts, up to 1 GB), deduped by
+  SHA-256; the file route answers Range requests. Position is last-write-wins by
+  the client's `at`. A book's highlights are ordinary highlights with
+  `document_id = 'book:<id>'`; the highlight's own kind is answered as
+  `highlight_kind` because `kind` there has always been the document's.
+  Imports: `scripts/import-books.mjs`, `scripts/import-apple-books-annotations.mjs`.
 - Work that can finish after the reply goes in `later(c)` (waitUntil); a saved
   link's page is fetched that way, so `POST /v1/links` returns at once with
   `fetched_at: null` and no `body`.

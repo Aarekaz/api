@@ -1,0 +1,311 @@
+import type { Env } from "../types/env";
+import { HttpError, shortHash } from "../lib/http";
+import { ulid } from "./documents-core";
+import { shiftDay } from "../utils/date";
+
+// Books: EPUBs and PDFs read in the app. The files are in the private bucket
+// (R2_PRIVATE, books/...) and are only ever read through /v1/books, behind the
+// bearer token; nothing here touches the public bucket or the website.
+
+export const BOOK_FORMATS = { epub: "application/epub+zip", pdf: "application/pdf" } as const;
+export type BookFormat = keyof typeof BOOK_FORMATS;
+export const BOOK_STATUSES = ["unread", "reading", "finished"] as const;
+export type BookStatus = typeof BOOK_STATUSES[number];
+
+/** The largest book file: 1 GB. */
+export const MAX_BOOK = 1024 * 1024 * 1024;
+/** Each multipart part but the last is exactly this long (R2 wants equal parts of 5 MiB or more; a Worker takes ~100 MB a request). */
+export const PART_SIZE = 16 * 1024 * 1024;
+/** An unfinished upload is offered again for this long; R2 drops unfinished multipart uploads after about a week. */
+const RESUME_FOR_MS = 6 * 86_400_000;
+
+export interface BookRow {
+  id: string; title: string; author: string | null; format: BookFormat; file_key: string; file_size: number; sha256: string;
+  cover_key: string | null; language: string | null; publisher: string | null; published: string | null;
+  description: string | null; page_count: number | null; shelf_item_id: number | null; collections_json: string | null;
+  status: BookStatus; progress: number; locator: string | null; position_at: string | null; position_device: string | null;
+  started_at: string | null; finished_at: string | null; last_opened_at: string | null;
+  added_at: string; updated_at: string; deleted_at: string | null;
+}
+
+export interface UploadRow {
+  id: string; r2_upload_id: string; file_key: string; filename: string; format: BookFormat; content_type: string;
+  size: number; sha256: string; part_size: number; created_at: string; completed_at: string | null; book_id: string | null;
+}
+
+export function privateBucket(env: Env): R2Bucket {
+  if (!env.R2_PRIVATE) throw new HttpError(503, "Private storage is not configured", "unavailable");
+  return env.R2_PRIVATE;
+}
+
+const apiBase = (env: Env) => env.API_BASE_URL?.replace(/\/$/, "") || "https://api.anuragd.me";
+
+function parseJsonText(raw: string | null): unknown {
+  if (raw === null) return null;
+  try { return JSON.parse(raw); } catch { return raw; }
+}
+
+function collectionsOf(raw: string | null): string[] {
+  const value = parseJsonText(raw);
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+export function presentBook(env: Env, row: BookRow) {
+  const base = `${apiBase(env)}/v1/books/${row.id}`;
+  return {
+    id: row.id,
+    title: row.title,
+    author: row.author,
+    format: row.format,
+    content_type: BOOK_FORMATS[row.format],
+    file_key: row.file_key,
+    file_size: row.file_size,
+    file_url: `${base}/file`,
+    sha256: row.sha256,
+    cover_key: row.cover_key,
+    // ?v= changes with the cover, so a client may keep an image by its url.
+    cover_url: row.cover_key ? `${base}/cover?v=${shortHash(row.cover_key)}` : null,
+    language: row.language,
+    publisher: row.publisher,
+    published: row.published,
+    description: row.description,
+    page_count: row.page_count,
+    shelf_item_id: row.shelf_item_id,
+    collections: collectionsOf(row.collections_json),
+    status: row.status,
+    progress: row.progress,
+    locator: parseJsonText(row.locator),
+    position_at: row.position_at,
+    position_device: row.position_device,
+    started_at: row.started_at,
+    finished_at: row.finished_at,
+    last_opened_at: row.last_opened_at,
+    added_at: row.added_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export type Book = ReturnType<typeof presentBook>;
+
+// MARK: Reads
+
+export async function listBooks(env: Env, options: { limit: number; after: [string, string] | null; status?: BookStatus }) {
+  const where = ["deleted_at IS NULL"];
+  const binds: unknown[] = [];
+  if (options.status) { where.push("status = ?"); binds.push(options.status); }
+  if (options.after) {
+    where.push("(added_at < ? OR (added_at = ? AND id < ?))");
+    binds.push(options.after[0], options.after[0], options.after[1]);
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM books WHERE ${where.join(" AND ")} ORDER BY added_at DESC, id DESC LIMIT ?`,
+  ).bind(...binds, options.limit + 1).all<BookRow>();
+  return results;
+}
+
+export async function getBook(env: Env, id: string): Promise<BookRow> {
+  const row = await env.DB.prepare("SELECT * FROM books WHERE id = ? AND deleted_at IS NULL").bind(id).first<BookRow>();
+  if (!row) throw new HttpError(404, "Book not found");
+  return row;
+}
+
+// MARK: Uploads
+
+export function formatOf(filename: string, contentType?: string | null): BookFormat | null {
+  const ext = filename.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
+  if (ext === "epub" || ext === "pdf") return ext;
+  const type = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (type === BOOK_FORMATS.epub) return "epub";
+  if (type === BOOK_FORMATS.pdf) return "pdf";
+  return null;
+}
+
+export const partCount = (size: number, partSize: number) => Math.max(1, Math.ceil(size / partSize));
+
+/** How long part `n` (1-based) of an upload must be. */
+export const partLength = (upload: Pick<UploadRow, "size" | "part_size">, n: number) =>
+  n < partCount(upload.size, upload.part_size) ? upload.part_size : upload.size - upload.part_size * (partCount(upload.size, upload.part_size) - 1);
+
+export function presentUpload(upload: UploadRow, uploaded: number[]) {
+  return {
+    upload_id: upload.id,
+    key: upload.file_key,
+    part_size: upload.part_size,
+    part_count: partCount(upload.size, upload.part_size),
+    uploaded_parts: uploaded,
+    size: upload.size,
+    sha256: upload.sha256,
+    format: upload.format,
+    content_type: upload.content_type,
+  };
+}
+
+export async function findBySha(env: Env, sha256: string) {
+  return env.DB.prepare("SELECT * FROM books WHERE sha256 = ?").bind(sha256).first<BookRow>();
+}
+
+/** The book with this file, brought back if it had been deleted (its file was never removed). */
+export async function existingBook(env: Env, sha256: string, now = new Date()): Promise<{ book: BookRow; restored: boolean } | null> {
+  const row = await findBySha(env, sha256);
+  if (!row) return null;
+  if (row.deleted_at === null) return { book: row, restored: false };
+  await env.DB.prepare("UPDATE books SET deleted_at = NULL, updated_at = ? WHERE id = ?").bind(now.toISOString(), row.id).run();
+  return { book: await getBook(env, row.id), restored: true };
+}
+
+export async function uploadedParts(env: Env, uploadId: string) {
+  const { results } = await env.DB.prepare(
+    "SELECT part_number, etag, size FROM book_upload_parts WHERE upload_id = ? ORDER BY part_number",
+  ).bind(uploadId).all<{ part_number: number; etag: string; size: number }>();
+  return results;
+}
+
+/** An unfinished upload of the same file, recent enough for R2 to still hold its parts. */
+export async function resumableUpload(env: Env, sha256: string, size: number, now = new Date()) {
+  return env.DB.prepare(
+    `SELECT * FROM book_uploads WHERE sha256 = ? AND size = ? AND completed_at IS NULL AND created_at > ?
+     ORDER BY created_at DESC LIMIT 1`,
+  ).bind(sha256, size, new Date(now.getTime() - RESUME_FOR_MS).toISOString()).first<UploadRow>();
+}
+
+export async function startUpload(env: Env, input: { filename: string; size: number; sha256: string; format: BookFormat }, now = new Date()) {
+  const id = ulid(now.getTime());
+  const key = `books/${id}.${input.format}`;
+  const contentType = BOOK_FORMATS[input.format];
+  const multipart = await privateBucket(env).createMultipartUpload(key, {
+    httpMetadata: { contentType, cacheControl: "private, max-age=31536000, immutable" },
+    customMetadata: { sha256: input.sha256 },
+  });
+  await env.DB.prepare(
+    `INSERT INTO book_uploads (id, r2_upload_id, file_key, filename, format, content_type, size, sha256, part_size, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(id, multipart.uploadId, key, input.filename, input.format, contentType, input.size, input.sha256, PART_SIZE, now.toISOString()).run();
+  return (await getUpload(env, id))!;
+}
+
+export async function getUpload(env: Env, id: string) {
+  return env.DB.prepare("SELECT * FROM book_uploads WHERE id = ?").bind(id).first<UploadRow>();
+}
+
+export async function storePart(env: Env, upload: UploadRow, n: number, data: ArrayBuffer, now = new Date()) {
+  const part = await privateBucket(env).resumeMultipartUpload(upload.file_key, upload.r2_upload_id).uploadPart(n, data);
+  await env.DB.prepare(
+    `INSERT INTO book_upload_parts (upload_id, part_number, etag, size, uploaded_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (upload_id, part_number) DO UPDATE SET etag = excluded.etag, size = excluded.size, uploaded_at = excluded.uploaded_at`,
+  ).bind(upload.id, n, part.etag, data.byteLength, now.toISOString()).run();
+  return part;
+}
+
+export interface BookMetadata {
+  title?: string | null; author?: string | null; format?: BookFormat | null; language?: string | null; publisher?: string | null;
+  published?: string | null; description?: string | null; page_count?: number | null;
+}
+
+const titleFromFilename = (filename: string) => filename.replace(/\.(epub|pdf)$/i, "").replace(/[_]+/g, " ").trim() || "Untitled";
+
+export async function insertBook(env: Env, upload: UploadRow, size: number, meta: BookMetadata, now = new Date()): Promise<BookRow> {
+  const title = meta.title?.trim() || titleFromFilename(upload.filename);
+  const author = meta.author?.trim() || null;
+  const shelfItemId = await matchShelfItem(env, title, author);
+  const stamp = now.toISOString();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO books (id, title, author, format, file_key, file_size, sha256, language, publisher, published, description,
+        page_count, shelf_item_id, collections_json, status, progress, added_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unread', 0, ?, ?)`,
+    ).bind(upload.id, title, author, upload.format, upload.file_key, size, upload.sha256, meta.language?.trim() || null,
+      meta.publisher?.trim() || null, meta.published?.trim() || null, meta.description?.trim() || null, meta.page_count ?? null,
+      shelfItemId, stamp, stamp),
+    env.DB.prepare("UPDATE book_uploads SET completed_at = ?, book_id = ? WHERE id = ?").bind(stamp, upload.id, upload.id),
+  ]);
+  return getBook(env, upload.id);
+}
+
+// MARK: Shelf
+
+/** A title compared loosely: lower case, no subtitle, letters and digits only. */
+export function looseTitle(title: string): string {
+  return title.toLowerCase().split(/:| - | — /)[0].normalize("NFKD").replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+const surname = (author: string) => author.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}\s]+/gu, " ").trim().split(/\s+/).pop() ?? "";
+
+/**
+ * The shelf's book (shelf_items, type 'book') this is, when that is obvious:
+ * exactly one with the same title (subtitles aside) whose author, when both
+ * have one, shares the surname. Otherwise none; the app can link it by hand.
+ */
+export async function matchShelfItem(env: Env, title: string, author: string | null): Promise<number | null> {
+  const want = looseTitle(title);
+  if (!want) return null;
+  let rows: Array<{ id: number; title: string | null; author: string | null }>;
+  try {
+    rows = (await env.DB.prepare("SELECT id, title, author FROM shelf_items WHERE type = 'book' AND title IS NOT NULL")
+      .all<{ id: number; title: string | null; author: string | null }>()).results;
+  } catch {
+    return null;
+  }
+  const same = rows.filter((r) => r.title && looseTitle(r.title) === want)
+    .filter((r) => !author || !r.author || r.author.split(/,|&| and /).some((a) => surname(a) === surname(author.split(/,|&| and /)[0])));
+  return same.length === 1 ? same[0].id : null;
+}
+
+export async function requireShelfBook(env: Env, id: number) {
+  const row = await env.DB.prepare("SELECT id FROM shelf_items WHERE id = ? AND type = 'book'").bind(id).first();
+  if (!row) throw new HttpError(404, "Shelf book not found");
+}
+
+// MARK: Stats
+
+/** One sitting's minutes, rounded, never negative. */
+export const sessionMinutes = (startedAt: string, endedAt: string) =>
+  Math.max(0, Math.round((Date.parse(endedAt) - Date.parse(startedAt)) / 60_000));
+
+/**
+ * Reading stats for a year: minutes per local day (a sitting counts on the day
+ * it started), the books finished in it, and streaks. The current streak runs
+ * to today, or to yesterday while today has no reading yet.
+ */
+export function readingStats(
+  sessions: Array<{ started_at: string; ended_at: string }>,
+  finished: Array<{ id: string; title: string; author: string | null; finished_at: string }>,
+  year: number, dayOf: (at: string) => string, today: string,
+) {
+  const perDay = new Map<string, { minutes: number; sessions: number }>();
+  for (const s of sessions) {
+    const day = dayOf(s.started_at);
+    const entry = perDay.get(day) ?? { minutes: 0, sessions: 0 };
+    entry.minutes += sessionMinutes(s.started_at, s.ended_at);
+    entry.sessions += 1;
+    perDay.set(day, entry);
+  }
+  const read = (day: string) => (perDay.get(day)?.sessions ?? 0) > 0;
+  const prefix = `${year}-`;
+  const days = [...perDay.entries()].filter(([day]) => day.startsWith(prefix)).sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, v]) => ({ date, minutes: v.minutes, sessions: v.sessions }));
+
+  let current = 0;
+  let cursor = read(today) ? today : shiftDay(today, -1);
+  while (read(cursor)) { current += 1; cursor = shiftDay(cursor, -1); }
+
+  let longest = 0;
+  let run = 0;
+  let last: string | null = null;
+  for (const { date } of days) {
+    run = last && shiftDay(last, 1) === date ? run + 1 : 1;
+    longest = Math.max(longest, run);
+    last = date;
+  }
+
+  const finishedInYear = finished.filter((b) => dayOf(b.finished_at).startsWith(prefix))
+    .sort((a, b) => a.finished_at.localeCompare(b.finished_at));
+  return {
+    year,
+    total_minutes: days.reduce((sum, d) => sum + d.minutes, 0),
+    reading_days: days.length,
+    days,
+    books_finished: finishedInYear.length,
+    finished: finishedInYear,
+    streak: { current, longest, today: read(today) },
+  };
+}

@@ -3,12 +3,26 @@ import { DocumentError } from "./documents";
 import { ulid } from "./documents-core";
 
 // Highlights: passages you mark while reading, with an optional note. They
-// belong to a document (a saved link or a page) and collect into one list.
+// belong to a document (a saved link or a page) or to a book (document_id
+// 'book:<id>', services/books.ts) and collect into one list.
+
+export const HIGHLIGHT_KINDS = ["highlight", "note", "bookmark"] as const;
+export type HighlightKind = typeof HIGHLIGHT_KINDS[number];
+
+/** A book's highlights are filed under this document id. */
+export const BOOK_DOCUMENT_PREFIX = "book:";
 
 export interface HighlightRow {
   id: string; document_id: string; text: string; prefix: string | null; suffix: string | null;
   note: string | null; color: string | null; created_at: string; updated_at: string; deleted_at: string | null;
   title?: string; kind?: string; url?: string | null; site?: string | null;
+  // Present once migration 0064 is applied.
+  locator?: string | null; highlight_kind?: string | null;
+}
+
+function parseLocator(raw: string | null | undefined): unknown {
+  if (raw === null || raw === undefined) return null;
+  try { return JSON.parse(raw); } catch { return raw; }
 }
 
 export function presentHighlight(row: HighlightRow) {
@@ -16,12 +30,40 @@ export function presentHighlight(row: HighlightRow) {
     id: row.id, document_id: row.document_id, text: row.text, prefix: row.prefix, suffix: row.suffix,
     note: row.note, color: row.color, created_at: row.created_at, updated_at: row.updated_at,
     ...(row.title !== undefined ? { title: row.title, kind: row.kind, url: row.url ?? null, site: row.site ?? null } : {}),
+    ...("highlight_kind" in row ? { locator: parseLocator(row.locator), highlight_kind: row.highlight_kind ?? "highlight" } : {}),
   };
 }
 
-const SELECT = `SELECT h.*, d.title, d.kind, l.url, l.site FROM highlights h
+// Before 0064 there is no books table and no locator/kind; the old read keeps
+// articles working if the Worker ships before the migration is applied.
+const LEGACY_SELECT = `SELECT h.*, d.title, d.kind, l.url, l.site FROM highlights h
   JOIN documents d ON d.id = h.document_id
   LEFT JOIN links l ON l.document_id = h.document_id`;
+const LEGACY_VISIBLE = "h.deleted_at IS NULL AND d.deleted_at IS NULL";
+
+// A highlight's own `kind` column is answered as `highlight_kind`: `kind` in a
+// highlight reply has always been the kind of document it is in (link, note…),
+// and a book's highlights say "book" there.
+const SELECT = `SELECT h.id, h.document_id, h.text, h.prefix, h.suffix, h.note, h.color, h.created_at, h.updated_at, h.deleted_at,
+  h.locator, h.kind AS highlight_kind,
+  COALESCE(d.title, b.title) AS title, CASE WHEN b.id IS NOT NULL THEN 'book' ELSE d.kind END AS kind, l.url, l.site
+  FROM highlights h
+  LEFT JOIN documents d ON d.id = h.document_id
+  LEFT JOIN books b ON h.document_id LIKE 'book:%' AND b.id = substr(h.document_id, 6)
+  LEFT JOIN links l ON l.document_id = h.document_id`;
+const VISIBLE = "h.deleted_at IS NULL AND ((d.id IS NOT NULL AND d.deleted_at IS NULL) OR (b.id IS NOT NULL AND b.deleted_at IS NULL))";
+
+const beforeBooks = (error: unknown) => error instanceof Error && /no such (table: books|column: (h\.)?(locator|kind))/i.test(error.message);
+
+/** Runs the read with the books-aware query, or the old one while 0064 isn't applied. */
+async function read<T>(run: (select: string, visible: string) => Promise<T>): Promise<T> {
+  try {
+    return await run(SELECT, VISIBLE);
+  } catch (error) {
+    if (!beforeBooks(error)) throw error;
+    return run(LEGACY_SELECT, LEGACY_VISIBLE);
+  }
+}
 
 function text(value: unknown, field: string, max: number, required = false): string | null {
   if (value === undefined || value === null) {
@@ -34,34 +76,80 @@ function text(value: unknown, field: string, max: number, required = false): str
   return trimmed || null;
 }
 
+const MAX_LOCATOR = 20_000;
+
+/** The locator as stored: any JSON value the app sends, kept as JSON text. */
+function locatorText(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const json = JSON.stringify(value);
+  if (json.length > MAX_LOCATOR) throw new DocumentError(`locator must be under ${MAX_LOCATOR} characters of JSON`, 400);
+  return json;
+}
+
+function kindOf(value: unknown): HighlightKind | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !(HIGHLIGHT_KINDS as readonly string[]).includes(value)) {
+    throw new DocumentError("kind must be highlight, note or bookmark", 400);
+  }
+  return value as HighlightKind;
+}
+
 /** Highlights newest first: `limit + 1` of them, so the caller can tell another page follows. `after` is the last page's [created_at, id]. */
 export async function listHighlights(env: Env, documentId?: string, limit = 500, after?: [string, string] | null) {
   const where = (documentId ? "h.document_id = ? AND " : "") + (after ? "(h.created_at < ? OR (h.created_at = ? AND h.id < ?)) AND " : "");
   const binds: unknown[] = documentId ? [documentId] : [];
   if (after) binds.push(after[0], after[0], after[1]);
-  const { results } = await env.DB.prepare(
-    `${SELECT} WHERE ${where}h.deleted_at IS NULL AND d.deleted_at IS NULL ORDER BY h.created_at DESC, h.id DESC LIMIT ?`,
-  ).bind(...binds, Math.min(Math.max(limit, 1), 2000) + 1).all<HighlightRow>();
-  return results;
+  return read(async (select, visible) => {
+    const { results } = await env.DB.prepare(
+      `${select} WHERE ${where}${visible} ORDER BY h.created_at DESC, h.id DESC LIMIT ?`,
+    ).bind(...binds, Math.min(Math.max(limit, 1), 2000) + 1).all<HighlightRow>();
+    return results;
+  });
 }
 
 export async function getHighlight(env: Env, id: string): Promise<HighlightRow> {
-  const row = await env.DB.prepare(`${SELECT} WHERE h.id = ? AND h.deleted_at IS NULL`).bind(id).first<HighlightRow>();
+  const row = await read((select) => env.DB.prepare(`${select} WHERE h.id = ? AND h.deleted_at IS NULL`).bind(id).first<HighlightRow>());
   if (!row) throw new DocumentError("Highlight not found", 404);
   return row;
 }
 
-export async function createHighlight(env: Env, input: Record<string, unknown>, now = new Date()): Promise<HighlightRow> {
-  const documentId = text(input.document_id, "document_id", 64, true)!;
+async function requireTarget(env: Env, documentId: string) {
+  if (documentId.startsWith(BOOK_DOCUMENT_PREFIX)) {
+    const book = await env.DB.prepare("SELECT id FROM books WHERE id = ? AND deleted_at IS NULL")
+      .bind(documentId.slice(BOOK_DOCUMENT_PREFIX.length)).first().catch(() => null);
+    if (!book) throw new DocumentError("Book not found", 404);
+    return;
+  }
   const doc = await env.DB.prepare("SELECT id FROM documents WHERE id = ? AND deleted_at IS NULL").bind(documentId).first();
   if (!doc) throw new DocumentError("Document not found", 404);
-  const id = ulid(now.getTime());
+}
+
+export async function createHighlight(env: Env, input: Record<string, unknown>, now = new Date()): Promise<HighlightRow> {
+  const documentId = text(input.document_id, "document_id", 64, true)!;
+  const kind = kindOf(input.kind);
+  const locator = locatorText(input.locator);
+  // A bookmark marks a place; it may carry no passage.
+  const passage = kind === "bookmark" ? text(input.text, "text", 5_000) ?? "" : text(input.text, "text", 5_000, true);
+  await requireTarget(env, documentId);
+  // An import keeps when the mark was made (never later than now).
+  const made = typeof input.created_at === "string" && !Number.isNaN(Date.parse(input.created_at))
+    ? new Date(Math.min(Date.parse(input.created_at), now.getTime())) : now;
+  const id = ulid(made.getTime());
   const stamp = now.toISOString();
-  await env.DB.prepare(
-    `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(id, documentId, text(input.text, "text", 5_000, true), text(input.prefix, "prefix", 200), text(input.suffix, "suffix", 200),
-    text(input.note, "note", 5_000), text(input.color, "color", 20), stamp, stamp).run();
+  const values = [id, documentId, passage, text(input.prefix, "prefix", 200), text(input.suffix, "suffix", 200),
+    text(input.note, "note", 5_000), text(input.color, "color", 20), made.toISOString(), stamp];
+  if (kind === null && locator === null) {
+    // What an article's highlight has always written (kind takes its default).
+    await env.DB.prepare(
+      `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(...values).run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at, locator, kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(...values, locator, kind ?? "highlight").run();
+  }
   return getHighlight(env, id);
 }
 
@@ -69,8 +157,15 @@ export async function updateHighlight(env: Env, id: string, input: Record<string
   const current = await getHighlight(env, id);
   const note = "note" in input ? text(input.note, "note", 5_000) : current.note;
   const color = "color" in input ? text(input.color, "color", 20) : current.color;
-  await env.DB.prepare("UPDATE highlights SET note = ?, color = ?, updated_at = ? WHERE id = ?")
-    .bind(note, color, now.toISOString(), id).run();
+  if ("locator" in input || "kind" in input) {
+    const locator = "locator" in input ? locatorText(input.locator) : current.locator ?? null;
+    const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";
+    await env.DB.prepare("UPDATE highlights SET note = ?, color = ?, locator = ?, kind = ?, updated_at = ? WHERE id = ?")
+      .bind(note, color, locator, kind, now.toISOString(), id).run();
+  } else {
+    await env.DB.prepare("UPDATE highlights SET note = ?, color = ?, updated_at = ? WHERE id = ?")
+      .bind(note, color, now.toISOString(), id).run();
+  }
   return getHighlight(env, id);
 }
 
