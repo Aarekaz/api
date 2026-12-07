@@ -21,7 +21,9 @@ describe("SITE_TOKEN", () => {
   it("reads every route in the website's contract", async () => {
     const reads = Object.entries(contract.paths).flatMap(([path, methods]) => Object.keys(methods).map((m) => [m.toUpperCase(), path]));
     expect(reads.length).toBeGreaterThan(10);
-    for (const [method, path] of reads) {
+    // A path parameter gets a sample value ("/v1/site/watch/titles/{id}" → ".../titles/1").
+    for (const [method, template] of reads) {
+      const path = template.replace(/\{[^}]+\}/g, "1");
       expect(isSiteRead(method, path), `${method} ${path}`).toBe(true);
       const res = await call(method, `${path}?limit=5`, "site-token");
       expect(res.status, path).toBe(200);

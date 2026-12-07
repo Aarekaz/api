@@ -11,6 +11,8 @@ const SITE_PATHS: RegExp[] = [
   /^\/v1\/(status|music\/now)$/,
   // Reading: published links and the published passages in them (routes/site-reading.ts, fixed fields).
   /^\/v1\/site\/(links|highlights)$/,
+  // Films and shows: published titles, fixed fields, viewings as days (services/watch.ts).
+  /^\/v1\/site\/watch\/(library|titles\/\d+)$/,
   /^\/v1\/(wrapped|traffic)\/\d{4}$/,
   // The WHOOP reads by name: not /profile (name, email, body measurements), which the site never shows.
   /^\/v1\/health\/whoop\/(overview|cycles|recoveries|sleeps|workouts)(\/[\w-]+)?$/,

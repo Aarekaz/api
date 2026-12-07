@@ -234,3 +234,73 @@ describe("shelf notes and public_caption", () => {
     expect(rows.find((r) => r.title === "New")?.public_caption).toBe("Hello");
   });
 });
+
+describe("GET /v1/site/watch", () => {
+  beforeEach(() => {
+    d1.db.exec(`
+      INSERT INTO shelf_items (id, type, title, note, public_caption, date_added, published, status, rating, rating_scale, created_at, updated_at) VALUES
+        (10, 'show', 'Public Show', 'MY PRIVATE SHOW NOTE', 'Watch it', '${T}', 1, 'watching', 4, 5, '${T}', '${T}'),
+        (11, 'show', 'Hidden Show', NULL, NULL, '${T}', 0, 'watching', NULL, NULL, '${T}', '${T}'),
+        (12, 'movie', 'Public Film', 'FILM NOTE', NULL, '${T}', 1, 'watched', NULL, NULL, '${T}', '${T}'),
+        (13, 'anime', 'Some Anime', NULL, NULL, '${T}', 1, 'watching', NULL, NULL, '${T}', '${T}');
+      INSERT INTO media_links (item_id, media_type, tmdb_id, created_at) VALUES (10, 'tv', 500, '${T}'), (11, 'tv', 501, '${T}');
+      INSERT INTO media_titles (media_type, tmdb_id, title, year, runtime, genres_json, overview, poster_path, seasons_json, refreshed_at) VALUES
+        ('tv', 500, 'Public Show', '2024', 45, '["Drama"]', 'An overview', '/p.jpg', '[{"season_number":1,"episode_count":2}]', '${T}');
+      INSERT INTO media_episodes (tmdb_id, season, episode, name, still_path, refreshed_at) VALUES
+        (500, 1, 1, 'Pilot', '/s1.jpg', '${T}'), (500, 1, 2, 'Second', NULL, '${T}');
+      INSERT INTO media_watches (item_id, season, episode, watched_at, run, rating, skipped, source, note, created_at) VALUES
+        (10, 1, 1, '2026-11-02T23:41:07.000Z', 0, 5, 0, 'tvtime', 'EPISODE NOTE', '${T}'),
+        (10, 1, 2, '2026-11-03T21:00:00.000Z', 0, NULL, 1, 'app', NULL, '${T}'),
+        (11, 1, 1, '2026-11-04T21:00:00.000Z', 0, NULL, 0, 'app', 'HIDDEN NOTE', '${T}'),
+        (12, NULL, NULL, '2026-10-01T20:00:00.000Z', 0, 4, 0, 'app', 'FILM VIEWING NOTE', '${T}');
+    `);
+  });
+
+  it("lists only published films and shows, with no note, rating per viewing, source or time", async () => {
+    const res = await call("/v1/site/watch/library");
+    expect(res.status).toBe(200);
+    const body = await json<{ items: Array<Record<string, unknown>> }>(res);
+    expect(body.items.map((i) => i.title)).toEqual(["Public Show", "Public Film"]);
+    const show = body.items[0];
+    expect(Object.keys(show).sort()).toEqual(["backdrop_url", "first_watched_on", "genres", "id", "last_watched_on", "next_air",
+      "overview", "poster_url", "progress", "public_caption", "rating", "release_date", "runtime", "seasons", "status", "title",
+      "type", "views", "year"]);
+    expect(show).toMatchObject({ public_caption: "Watch it", genres: ["Drama"], first_watched_on: "2026-11-02", last_watched_on: "2026-11-02",
+      progress: { watched: 1, total: 2, season: 1, episode: 2 } });
+    const text = JSON.stringify(body);
+    for (const secret of ["NOTE", "Hidden Show", "Some Anime", "tvtime", "T23:41", "skipped"]) expect(text).not.toContain(secret);
+  });
+
+  it("opens a published title with its episodes and the days it was watched", async () => {
+    const res = await call("/v1/site/watch/titles/10");
+    expect(res.status).toBe(200);
+    const body = await json<Record<string, unknown>>(res);
+    expect(body.episodes).toEqual([
+      { season: 1, episode: 1, name: "Pilot", air_date: null, runtime: null, still_url: expect.stringContaining("/s1.jpg"), overview: null },
+      { season: 1, episode: 2, name: "Second", air_date: null, runtime: null, still_url: null, overview: null },
+    ]);
+    expect(body.watched).toEqual([{ season: 1, episode: 1, run: 0, on: "2026-11-02" }]);
+    expect(JSON.stringify(body)).not.toContain("NOTE");
+    const film = await json<Record<string, unknown>>(await call("/v1/site/watch/titles/12"));
+    expect(film).toMatchObject({ views: 1, watched: [{ season: null, episode: null, run: 0, on: "2026-10-01" }], episodes: [] });
+    expect(JSON.stringify(film)).not.toContain("NOTE");
+  });
+
+  it("answers 404 for an unpublished title or an anime, refuses a bad id, and never writes or calls TMDB", async () => {
+    for (const id of [11, 13, 999]) expect((await call(`/v1/site/watch/titles/${id}`)).status, String(id)).toBe(404);
+    // Not a site path at all for the site's token; the route itself answers the owner's 400.
+    expect((await call("/v1/site/watch/titles/abc")).status).toBe(403);
+    const bad = await call("/v1/site/watch/titles/abc", "owner-token");
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "Invalid id" });
+    expect(d1.queries.some((q) => /^\s*(insert|update|delete)/i.test(q))).toBe(false);
+  });
+
+  it("are the website's reads; the app's /v1/watch stays closed to its token", async () => {
+    expect(isSiteRead("GET", "/v1/site/watch/library")).toBe(true);
+    expect(isSiteRead("GET", "/v1/site/watch/titles/10")).toBe(true);
+    expect(isSiteRead("GET", "/v1/site/watch/titles/x")).toBe(false);
+    expect(isSiteRead("GET", "/v1/watch/library")).toBe(false);
+    expect(isSiteRead("GET", "/v1/watch/titles/10")).toBe(false);
+  });
+});

@@ -745,3 +745,100 @@ export async function shelfIdsFor(env: Env, type: TmdbMediaType, tmdbIds: number
   ).bind(type, ...tmdbIds).all<{ item_id: number; tmdb_id: number }>();
   return new Map((results ?? []).map((row) => [row.tmdb_id, row.item_id]));
 }
+
+// ---------------------------------------------------------------------------
+// What anuragd.me may read (GET /v1/site/watch/library and /titles/:id)
+//
+// Published films and shows only (not anime, which the site's shelf leaves out),
+// whoever asks. A fixed set of fields: never the owner's note or a viewing's
+// note, rating or source. Viewings are days (YYYY-MM-DD), never times. These
+// reads never call TMDB or write: what's cached is what the site gets.
+
+const SITE_TYPES = `s.type IN ('movie', 'show') AND s.published = 1`;
+// Without the private note; with the site's caption (0065; dropped while it isn't applied).
+const SITE_CAPTION = ", s.public_caption";
+const SITE_SELECT = ITEM_SELECT.replace("s.created_at, s.note,", `s.created_at, NULL AS note${SITE_CAPTION},`);
+
+const day = (instant: string | null | undefined) => (instant ? instant.slice(0, 10) : null);
+
+async function siteRead<T>(run: (select: string) => Promise<T>): Promise<T> {
+  try {
+    return await run(SITE_SELECT);
+  } catch (error) {
+    if (!(error instanceof Error && /no such column: s\.public_caption/i.test(error.message))) throw error;
+    return run(SITE_SELECT.replace(SITE_CAPTION, ""));
+  }
+}
+
+/** A published title as the site gets it: these fields and no others. */
+function siteItem(row: ItemRow & { public_caption?: string | null }, watches: WatchRow[]) {
+  const item = shapeItem(row, watches);
+  const progress = item.progress;
+  return {
+    id: item.id,
+    type: item.type as "movie" | "show",
+    title: item.title,
+    year: item.year,
+    status: item.status,
+    rating: item.rating,
+    public_caption: row.public_caption ?? null,
+    poster_url: item.poster_url,
+    backdrop_url: item.backdrop_url,
+    runtime: item.runtime,
+    genres: item.genres,
+    overview: item.overview,
+    release_date: item.release_date,
+    first_watched_on: day(item.first_watched_at),
+    last_watched_on: day(item.last_watched_at),
+    views: item.views,
+    seasons: item.seasons,
+    progress: progress
+      ? { watched: progress.watched, total: progress.total, aired: progress.aired, season: progress.season, episode: progress.episode }
+      : null,
+    next_air: item.next_air ? { season: item.next_air.season_number, episode: item.next_air.episode_number, air_date: item.next_air.air_date ?? null } : null,
+  };
+}
+
+const SITE_WATCHES = `SELECT w.id, w.item_id, w.season, w.episode, w.watched_at, w.run, NULL AS rating, w.skipped, '' AS source, NULL AS note
+  FROM media_watches w JOIN shelf_items s ON s.id = w.item_id WHERE ${SITE_TYPES}`;
+
+/** Every published film and show, in one read. */
+export async function siteLibrary(env: Env) {
+  return siteRead(async (select) => {
+    const [items, watches] = await env.DB.batch([
+      env.DB.prepare(`${select} WHERE ${SITE_TYPES} ORDER BY s.id`),
+      env.DB.prepare(SITE_WATCHES),
+    ]);
+    const byItem = new Map<number, WatchRow[]>();
+    for (const watch of (watches.results ?? []) as WatchRow[]) byItem.set(watch.item_id, [...(byItem.get(watch.item_id) ?? []), watch]);
+    return ((items.results ?? []) as ItemRow[]).map((row) => siteItem(row, byItem.get(row.id) ?? []));
+  });
+}
+
+/** One published title's page: its details, every cached episode and the days it was watched. Null when it isn't public. */
+export async function siteTitle(env: Env, itemId: number) {
+  const row = await siteRead((select) => env.DB.prepare(`${select} WHERE s.id = ? AND ${SITE_TYPES}`).bind(itemId).first<ItemRow>());
+  if (!row) return null;
+  const { results: watches } = await env.DB.prepare(`${SITE_WATCHES} AND w.item_id = ? ORDER BY w.watched_at, w.id`).bind(itemId).all<WatchRow>();
+  const episodes = row.link_type === "tv" && row.link_id
+    ? ((await env.DB.prepare(
+        "SELECT season, episode, name, air_date, runtime, still_path, overview FROM media_episodes WHERE tmdb_id = ? ORDER BY season, episode",
+      ).bind(row.link_id).all<{ season: number; episode: number; name: string | null; air_date: string | null; runtime: number | null; still_path: string | null; overview: string | null }>()).results ?? [])
+    : [];
+  return {
+    ...siteItem(row, watches ?? []),
+    episodes: episodes.map((episode) => ({
+      season: episode.season,
+      episode: episode.episode,
+      name: episode.name,
+      air_date: episode.air_date,
+      runtime: episode.runtime,
+      still_url: tmdbPosterUrl(episode.still_path, "w300") ?? null,
+      overview: episode.overview,
+    })),
+    // Each viewing as a day; skipped episodes aren't viewings.
+    watched: (watches ?? []).filter((watch) => !watch.skipped).map((watch) => ({
+      season: watch.season, episode: watch.episode, run: watch.run, on: day(watch.watched_at),
+    })),
+  };
+}

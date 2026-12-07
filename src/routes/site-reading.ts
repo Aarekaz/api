@@ -4,6 +4,7 @@ import type { Env } from "../types/env";
 import { clampLimit } from "../utils/query";
 import { encodeCursor } from "../lib/http";
 import { apiTags, authSecurity, cursorQuery, okResponses, openApiRegistry } from "../schemas/openapi";
+import { siteLibrary, siteTitle } from "../services/watch";
 
 /**
  * What anuragd.me may read of the owner's reading: GET /v1/site/links and
@@ -114,13 +115,24 @@ app.get("/highlights", async (c) => {
   }
 });
 
+// Films and shows: published ones only, fixed fields, viewings as days (services/watch.ts).
+app.get("/watch/library", async (c) => c.json({ items: await siteLibrary(c.env) }));
+
+app.get("/watch/titles/:id", async (c) => {
+  const raw = c.req.param("id");
+  const id = /^\d{1,12}$/.test(raw) ? Number(raw) : 0;
+  if (!id) return c.json({ error: "Invalid id" }, 400);
+  const title = await siteTitle(c.env, id);
+  return title ? c.json(title) : c.json({ error: "Title not found" }, 404);
+});
+
 // MARK: OpenAPI
 
 const TAG = "Site reading";
 apiTags.push({
   name: TAG,
-  description: `What anuragd.me shows of the owner's reading: saved links the owner published, and the passages in them \
-the owner published one by one. Fixed fields only: never the article, a note, tags or reading progress. Both lists are \
+  description: `What anuragd.me shows of the owner's reading and watching: saved links the owner published, the passages in them \
+the owner published one by one, and published films and shows (GET /v1/site/watch/...). Fixed fields only: never the article, a note, tags or reading progress. Both lists are \
 newest saved (or marked) first, paged by \`cursor\`. Read-only; the website's token may call them. Publishing happens \
 in the apps (PATCH /v1/links/{id} and /v1/highlights/{id} with \`published\`), after a two-step confirm.`,
 });
@@ -175,6 +187,75 @@ openApiRegistry.registerPath({
     }),
   },
   responses: okResponses(z.object({ items: z.array(siteHighlightSchema), next_cursor: z.string().nullable() })),
+});
+
+const nullableString = z.string().nullable();
+const watchSeasonSchema = z.object({ number: z.number().int(), episodes: z.number().int(), air_date: nullableString });
+
+export const siteWatchItemSchema = openApiRegistry.register("SiteWatchItemResponse", z.object({
+  id: z.number().int().openapi({ description: "The shelf item's id" }),
+  type: z.enum(["movie", "show"]),
+  title: z.string(),
+  year: nullableString,
+  status: nullableString.openapi({ description: "watched, watching, completed, want_to_watch, paused or dropped" }),
+  rating: z.number().nullable().openapi({ description: "Out of 5" }),
+  public_caption: nullableString.openapi({ description: "The owner's words for the site" }),
+  poster_url: nullableString,
+  backdrop_url: nullableString,
+  runtime: z.number().int().nullable().openapi({ description: "Minutes: a film's length, a show's usual episode" }),
+  genres: z.array(z.string()),
+  overview: nullableString,
+  release_date: nullableString,
+  first_watched_on: nullableString.openapi({ description: "YYYY-MM-DD" }),
+  last_watched_on: nullableString.openapi({ description: "YYYY-MM-DD" }),
+  views: z.number().int().nullable().openapi({ description: "Films: times watched. Null for shows" }),
+  seasons: z.array(watchSeasonSchema),
+  progress: z.object({
+    watched: z.number().int(),
+    total: z.number().int().nullable(),
+    aired: z.number().int().nullable(),
+    season: z.number().int().nullable(),
+    episode: z.number().int().nullable(),
+  }).nullable().openapi({ description: "Shows: episodes watched of this run, and the furthest one. Null for films" }),
+  next_air: z.object({ season: z.number().int(), episode: z.number().int(), air_date: nullableString }).nullable()
+    .openapi({ description: "Shows: TMDB's next episode to air" }),
+}));
+
+export const siteWatchTitleSchema = openApiRegistry.register("SiteWatchTitleResponse", siteWatchItemSchema.extend({
+  episodes: z.array(z.object({
+    season: z.number().int(),
+    episode: z.number().int(),
+    name: nullableString,
+    air_date: nullableString,
+    runtime: z.number().int().nullable(),
+    still_url: nullableString,
+    overview: nullableString,
+  })),
+  watched: z.array(z.object({
+    season: z.number().int().nullable(),
+    episode: z.number().int().nullable(),
+    run: z.number().int().openapi({ description: "0 the first time through, 1 a rewatch, …" }),
+    on: nullableString.openapi({ description: "The day it was watched, YYYY-MM-DD (never a time)" }),
+  })).openapi({ description: "Every viewing, oldest first: a film's each time, a show's per episode" }),
+}));
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/site/watch/library",
+  tags: [TAG],
+  summary: "Films and shows on anuragd.me",
+  security: authSecurity,
+  responses: okResponses(z.object({ items: z.array(siteWatchItemSchema) })),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/site/watch/titles/{id}",
+  tags: [TAG],
+  summary: "One film or show on anuragd.me: details, episodes and the days it was watched",
+  security: authSecurity,
+  request: { params: z.object({ id: z.string() }) },
+  responses: okResponses(siteWatchTitleSchema),
 });
 
 export default app;

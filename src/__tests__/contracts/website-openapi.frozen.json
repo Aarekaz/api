@@ -311,6 +311,49 @@
           }
         }
       }
+    },
+    "/v1/site/watch/library": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SiteWatchItemResponse"
+                      }
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/site/watch/titles/{id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SiteWatchTitleResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1357,6 +1400,276 @@
           "icon_url",
           "visibility",
           "public_caption"
+        ]
+      },
+      "SiteWatchItemResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The shelf item's id"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "show"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": "string",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "nullable": true,
+            "description": "watched, watching, completed, want_to_watch, paused or dropped"
+          },
+          "rating": {
+            "type": "number",
+            "nullable": true,
+            "description": "Out of 5"
+          },
+          "public_caption": {
+            "type": "string",
+            "nullable": true,
+            "description": "The owner's words for the site"
+          },
+          "poster_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "backdrop_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "runtime": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Minutes: a film's length, a show's usual episode"
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "overview": {
+            "type": "string",
+            "nullable": true
+          },
+          "release_date": {
+            "type": "string",
+            "nullable": true
+          },
+          "first_watched_on": {
+            "type": "string",
+            "nullable": true,
+            "description": "YYYY-MM-DD"
+          },
+          "last_watched_on": {
+            "type": "string",
+            "nullable": true,
+            "description": "YYYY-MM-DD"
+          },
+          "views": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Films: times watched. Null for shows"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "integer"
+                },
+                "episodes": {
+                  "type": "integer"
+                },
+                "air_date": {
+                  "type": "string",
+                  "nullable": true
+                }
+              },
+              "required": [
+                "number",
+                "episodes",
+                "air_date"
+              ]
+            }
+          },
+          "progress": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "watched": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer",
+                "nullable": true
+              },
+              "aired": {
+                "type": "integer",
+                "nullable": true
+              },
+              "season": {
+                "type": "integer",
+                "nullable": true
+              },
+              "episode": {
+                "type": "integer",
+                "nullable": true
+              }
+            },
+            "required": [
+              "watched",
+              "total",
+              "aired",
+              "season",
+              "episode"
+            ],
+            "description": "Shows: episodes watched of this run, and the furthest one. Null for films"
+          },
+          "next_air": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "season": {
+                "type": "integer"
+              },
+              "episode": {
+                "type": "integer"
+              },
+              "air_date": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "required": [
+              "season",
+              "episode",
+              "air_date"
+            ],
+            "description": "Shows: TMDB's next episode to air"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "title",
+          "year",
+          "status",
+          "rating",
+          "public_caption",
+          "poster_url",
+          "backdrop_url",
+          "runtime",
+          "genres",
+          "overview",
+          "release_date",
+          "first_watched_on",
+          "last_watched_on",
+          "views",
+          "seasons",
+          "progress",
+          "next_air"
+        ]
+      },
+      "SiteWatchTitleResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SiteWatchItemResponse"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "episodes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "season": {
+                      "type": "integer"
+                    },
+                    "episode": {
+                      "type": "integer"
+                    },
+                    "name": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "air_date": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "runtime": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "still_url": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "overview": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "season",
+                    "episode",
+                    "name",
+                    "air_date",
+                    "runtime",
+                    "still_url",
+                    "overview"
+                  ]
+                }
+              },
+              "watched": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "season": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "episode": {
+                      "type": "integer",
+                      "nullable": true
+                    },
+                    "run": {
+                      "type": "integer",
+                      "description": "0 the first time through, 1 a rewatch, …"
+                    },
+                    "on": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "The day it was watched, YYYY-MM-DD (never a time)"
+                    }
+                  },
+                  "required": [
+                    "season",
+                    "episode",
+                    "run",
+                    "on"
+                  ]
+                },
+                "description": "Every viewing, oldest first: a film's each time, a show's per episode"
+              }
+            },
+            "required": [
+              "episodes",
+              "watched"
+            ]
+          }
         ]
       },
       "SkillResponse": {

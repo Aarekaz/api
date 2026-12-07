@@ -30,6 +30,8 @@ export function pagesFor(method: string, path: string): string[] {
   if (under("/v1/posts")) return ["/", "/blog"];
   if (under("/v1/shelf") || under("/v1/site/shelf-sections") || under("/v1/settings")) return SHELF;
   if (under("/v1/photos")) return ["/photography"];
+  // A viewing logged or a title added: the shelf's films and shows (GET /v1/site/watch/... too).
+  if (under("/v1/watch") && !under("/v1/watch/picks")) return ["/shelf", "/shelf/movies", "/shelf/shows"];
   // A link or a passage put on (or taken off) the site, or its caption: the reading log on /shelf/links.
   if (method === "PATCH" && /^\/v1\/(links|highlights)\/[^/]+$/.test(p)) return ["/shelf/links"];
   if (under("/v1/uses")) return ["/uses"];
