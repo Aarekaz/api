@@ -304,3 +304,46 @@ describe("GET /v1/site/watch", () => {
     expect(isSiteRead("GET", "/v1/watch/titles/10")).toBe(false);
   });
 });
+
+describe("GET /v1/site/diary", () => {
+  beforeEach(() => {
+    d1.db.exec(`
+      INSERT INTO shelf_items (id, type, title, author, note, date_added, published, status, rating, rating_scale, created_at, updated_at) VALUES
+        (20, 'book', 'Public Book', 'An Author', 'BOOK NOTE', '${T}', 1, 'completed', 4, 5, '${T}', '${T}'),
+        (21, 'movie', 'Hidden Film', NULL, NULL, '${T}', 0, 'watched', NULL, NULL, '${T}', '${T}'),
+        (22, 'quote', 'A Quote', NULL, NULL, '${T}', 1, NULL, NULL, NULL, '${T}', '${T}');
+      INSERT INTO shelf_log (id, item_id, kind, logged_at, progress_current, progress_total, progress_unit, rating, note, rewatch, created_at) VALUES
+        (1, 20, 'started', '2026-11-01T08:15:00.000Z', NULL, NULL, NULL, NULL, 'START NOTE', 0, '${T}'),
+        (2, 20, 'progress', '2026-11-03', 120, 300, 'pages', NULL, NULL, 0, '${T}'),
+        (3, 20, 'note', '2026-11-04', NULL, NULL, NULL, NULL, 'ONLY A NOTE', 0, '${T}'),
+        (4, 20, 'finished', '2026-11-05T22:30:00.000Z', NULL, NULL, NULL, 4, 'FINISH NOTE', 0, '${T}'),
+        (5, 21, 'finished', '2026-11-06', NULL, NULL, NULL, 5, NULL, 0, '${T}'),
+        (6, 22, 'started', '2026-11-07', NULL, NULL, NULL, NULL, NULL, 0, '${T}');
+    `);
+  });
+
+  it("lists published items' entries as days, newest first, with no note or time", async () => {
+    const res = await call("/v1/site/diary");
+    expect(res.status).toBe(200);
+    const body = await json<Page>(res);
+    expect(body.items.map((i) => i.id)).toEqual([4, 2, 1]);
+    expect(body.items[0]).toEqual({ id: 4, item_id: 20, type: "book", title: "Public Book", author: "An Author", image_url: null,
+      kind: "finished", on: "2026-11-05", rating: 4, rating_scale: 5, rewatch: false, season: null, episode: null, progress: null });
+    expect(body.items[1].progress).toEqual({ current: 120, total: 300, unit: "pages" });
+    const text = JSON.stringify(body);
+    for (const secret of ["NOTE", "Hidden Film", "A Quote", "T08:15", "T22:30"]) expect(text).not.toContain(secret);
+  });
+
+  it("pages by cursor, filters by type and item, and refuses bad input", async () => {
+    const first = await json<Page>(await call("/v1/site/diary?limit=2"));
+    expect(first.items.map((i) => i.id)).toEqual([4, 2]);
+    const second = await json<Page>(await call(`/v1/site/diary?limit=2&cursor=${first.next_cursor}`));
+    expect(second).toMatchObject({ items: [{ id: 1 }], next_cursor: null });
+    expect((await json<Page>(await call("/v1/site/diary?type=movie"))).items).toEqual([]);
+    expect((await json<Page>(await call("/v1/site/diary?item_id=20&type=book"))).items).toHaveLength(3);
+    expect((await call("/v1/site/diary?item_id=x")).status).toBe(400);
+    expect((await call("/v1/site/diary?cursor=nope")).status).toBe(400);
+    expect(isSiteRead("GET", "/v1/site/diary")).toBe(true);
+    expect(d1.queries.some((q) => /^\s*(insert|update|delete)/i.test(q))).toBe(false);
+  });
+});

@@ -354,6 +354,38 @@
           }
         }
       }
+    },
+    "/v1/site/diary": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SiteDiaryEntryResponse"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1299,6 +1331,105 @@
           "id",
           "created_at",
           "updated_at"
+        ]
+      },
+      "SiteDiaryEntryResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "item_id": {
+            "type": "integer",
+            "description": "The shelf item's id"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "book",
+              "manga",
+              "movie",
+              "show",
+              "anime"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "nullable": true
+          },
+          "author": {
+            "type": "string",
+            "nullable": true
+          },
+          "image_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "description": "started, progress, finished, paused, dropped, want or rated"
+          },
+          "on": {
+            "type": "string",
+            "description": "The day, YYYY-MM-DD (never a time)"
+          },
+          "rating": {
+            "type": "number",
+            "nullable": true
+          },
+          "rating_scale": {
+            "type": "number",
+            "nullable": true
+          },
+          "rewatch": {
+            "type": "boolean"
+          },
+          "season": {
+            "type": "integer",
+            "nullable": true
+          },
+          "episode": {
+            "type": "integer",
+            "nullable": true
+          },
+          "progress": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "current": {
+                "type": "number"
+              },
+              "total": {
+                "type": "number",
+                "nullable": true
+              },
+              "unit": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "required": [
+              "current",
+              "total",
+              "unit"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "item_id",
+          "type",
+          "title",
+          "author",
+          "image_url",
+          "kind",
+          "on",
+          "rating",
+          "rating_scale",
+          "rewatch",
+          "season",
+          "episode",
+          "progress"
         ]
       },
       "SiteHighlightResponse": {

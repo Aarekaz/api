@@ -126,13 +126,74 @@ app.get("/watch/titles/:id", async (c) => {
   return title ? c.json(title) : c.json({ error: "Title not found" }, 404);
 });
 
+// The diary: starts, finishes and ratings of published books, films and shows, as days.
+// Never a note (note-only entries are left out), never a time of day.
+const DIARY = `SELECT l.id, l.item_id, s.type, s.title, s.author,
+  COALESCE(s.cover_override_url, s.image_url) AS image_url, l.kind, substr(l.logged_at, 1, 10) AS on_day,
+  l.rating, s.rating_scale, l.rewatch, l.season, l.episode, l.progress_current, l.progress_total, l.progress_unit
+  FROM shelf_log l JOIN shelf_items s ON s.id = l.item_id
+  WHERE s.published = 1 AND s.type IN ('book','manga','movie','show','anime') AND l.kind <> 'note'`;
+const DIARY_TYPES = new Set(["book", "manga", "movie", "show", "anime"]);
+
+type DiaryRow = {
+  id: number; item_id: number; type: string; title: string | null; author: string | null; image_url: string | null;
+  kind: string; on_day: string; rating: number | null; rating_scale: number | null; rewatch: number | null;
+  season: number | null; episode: number | null; progress_current: number | null; progress_total: number | null;
+  progress_unit: string | null;
+};
+
+/** A diary entry exactly as the site gets it. */
+export function siteDiaryEntry(row: DiaryRow) {
+  return {
+    id: row.id, item_id: row.item_id, type: row.type, title: row.title, author: row.author, image_url: row.image_url,
+    kind: row.kind, on: row.on_day, rating: row.rating, rating_scale: row.rating_scale, rewatch: Boolean(row.rewatch),
+    season: row.season, episode: row.episode,
+    progress: row.progress_current == null ? null
+      : { current: row.progress_current, total: row.progress_total, unit: row.progress_unit },
+  };
+}
+
+app.get("/diary", async (c) => {
+  const after = cursorOf(c.req.query("cursor"));
+  if (after === undefined || (after && !/^\d+$/.test(after[1]))) return c.json({ error: "Invalid cursor" }, 400);
+  const limit = clampLimit(c.req.query("limit"), 100, 500);
+  const clauses: string[] = [];
+  const binds: unknown[] = [];
+  const types = (c.req.query("type") ?? "").toLowerCase().split(",").map((t) => t.trim()).filter((t) => DIARY_TYPES.has(t));
+  if (types.length) {
+    clauses.push(`s.type IN (${types.map(() => "?").join(", ")})`);
+    binds.push(...types);
+  }
+  const rawItem = c.req.query("item_id");
+  if (rawItem !== undefined) {
+    if (!/^\d{1,12}$/.test(rawItem)) return c.json({ error: "Invalid item_id" }, 400);
+    clauses.push("l.item_id = ?");
+    binds.push(Number(rawItem));
+  }
+  if (after) {
+    clauses.push("(substr(l.logged_at, 1, 10) < ? OR (substr(l.logged_at, 1, 10) = ? AND l.id < ?))");
+    binds.push(after[0], after[0], Number(after[1]));
+  }
+  const where = clauses.map((clause) => ` AND ${clause}`).join("");
+  const { results } = await c.env.DB.prepare(
+    `${DIARY}${where} ORDER BY substr(l.logged_at, 1, 10) DESC, l.id DESC LIMIT ?`,
+  ).bind(...binds, limit + 1).all<DiaryRow>();
+  const rows = results ?? [];
+  const items = rows.slice(0, limit);
+  const last = items[items.length - 1];
+  return c.json({
+    items: items.map(siteDiaryEntry),
+    next_cursor: rows.length > limit && last ? encodeCursor([last.on_day, String(last.id)]) : null,
+  });
+});
+
 // MARK: OpenAPI
 
 const TAG = "Site reading";
 apiTags.push({
   name: TAG,
   description: `What anuragd.me shows of the owner's reading and watching: saved links the owner published, the passages in them \
-the owner published one by one, and published films and shows (GET /v1/site/watch/...). Fixed fields only: never the article, a note, tags or reading progress. Both lists are \
+the owner published one by one, published films and shows (GET /v1/site/watch/...), and the diary of published items as days (GET /v1/site/diary, never a note). Fixed fields only: never the article, a note, tags or reading progress. Both lists are \
 newest saved (or marked) first, paged by \`cursor\`. Read-only; the website's token may call them. Publishing happens \
 in the apps (PATCH /v1/links/{id} and /v1/highlights/{id} with \`published\`), after a two-step confirm.`,
 });
@@ -256,6 +317,38 @@ openApiRegistry.registerPath({
   security: authSecurity,
   request: { params: z.object({ id: z.string() }) },
   responses: okResponses(siteWatchTitleSchema),
+});
+
+export const siteDiaryEntrySchema = openApiRegistry.register("SiteDiaryEntryResponse", z.object({
+  id: z.number().int(),
+  item_id: z.number().int().openapi({ description: "The shelf item's id" }),
+  type: z.enum(["book", "manga", "movie", "show", "anime"]),
+  title: nullableString,
+  author: nullableString,
+  image_url: nullableString,
+  kind: z.string().openapi({ description: "started, progress, finished, paused, dropped, want or rated" }),
+  on: z.string().openapi({ description: "The day, YYYY-MM-DD (never a time)" }),
+  rating: z.number().nullable(),
+  rating_scale: z.number().nullable(),
+  rewatch: z.boolean(),
+  season: z.number().int().nullable(),
+  episode: z.number().int().nullable(),
+  progress: z.object({ current: z.number(), total: z.number().nullable(), unit: nullableString }).nullable(),
+}));
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/site/diary",
+  tags: [TAG],
+  summary: "The diary on anuragd.me: published books, films and shows, newest day first",
+  security: authSecurity,
+  request: {
+    query: pageQuery(500, 100).extend({
+      type: z.string().optional().openapi({ description: "Comma list of book, manga, movie, show, anime" }),
+      item_id: z.string().optional().openapi({ description: "Only this item's entries" }),
+    }),
+  },
+  responses: okResponses(z.object({ items: z.array(siteDiaryEntrySchema), next_cursor: z.string().nullable() })),
 });
 
 export default app;

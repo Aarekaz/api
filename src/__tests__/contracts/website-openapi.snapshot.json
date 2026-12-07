@@ -359,6 +359,171 @@
           }
         }
       }
+    },
+    "/v1/site/diary": {
+      "get": {
+        "tags": [
+          "Site reading"
+        ],
+        "summary": "The diary on anuragd.me: published books, films and shows, newest day first",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "description": "Default 100"
+            },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "next_cursor from the page before"
+            },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Comma list of book, manga, movie, show, anime"
+            },
+            "required": false,
+            "name": "type",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "description": "Only this item's entries"
+            },
+            "required": false,
+            "name": "item_id",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SiteDiaryEntryResponse"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "details": {
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "error"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1261,6 +1426,105 @@
           "id",
           "created_at",
           "updated_at"
+        ]
+      },
+      "SiteDiaryEntryResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "item_id": {
+            "type": "integer",
+            "description": "The shelf item's id"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "book",
+              "manga",
+              "movie",
+              "show",
+              "anime"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "nullable": true
+          },
+          "author": {
+            "type": "string",
+            "nullable": true
+          },
+          "image_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "description": "started, progress, finished, paused, dropped, want or rated"
+          },
+          "on": {
+            "type": "string",
+            "description": "The day, YYYY-MM-DD (never a time)"
+          },
+          "rating": {
+            "type": "number",
+            "nullable": true
+          },
+          "rating_scale": {
+            "type": "number",
+            "nullable": true
+          },
+          "rewatch": {
+            "type": "boolean"
+          },
+          "season": {
+            "type": "integer",
+            "nullable": true
+          },
+          "episode": {
+            "type": "integer",
+            "nullable": true
+          },
+          "progress": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "current": {
+                "type": "number"
+              },
+              "total": {
+                "type": "number",
+                "nullable": true
+              },
+              "unit": {
+                "type": "string",
+                "nullable": true
+              }
+            },
+            "required": [
+              "current",
+              "total",
+              "unit"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "item_id",
+          "type",
+          "title",
+          "author",
+          "image_url",
+          "kind",
+          "on",
+          "rating",
+          "rating_scale",
+          "rewatch",
+          "season",
+          "episode",
+          "progress"
         ]
       },
       "SiteHighlightResponse": {

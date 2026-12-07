@@ -116,7 +116,7 @@ describe("website freeze", () => {
   it("covers the endpoints the website reads", () => {
     expect(Object.keys(snapshot.paths).sort()).toEqual([
       "/v1/education", "/v1/experience", "/v1/github", "/v1/now", "/v1/photos", "/v1/posts", "/v1/profile",
-      "/v1/projects", "/v1/settings", "/v1/shelf", "/v1/site/highlights", "/v1/site/links", "/v1/site/watch/library",
+      "/v1/projects", "/v1/settings", "/v1/shelf", "/v1/site/diary", "/v1/site/highlights", "/v1/site/links", "/v1/site/watch/library",
       "/v1/site/watch/titles/{id}", "/v1/skills", "/v1/uses",
       "/v1/wakatime", "/v1/wakatime/hourly",
     ]);
