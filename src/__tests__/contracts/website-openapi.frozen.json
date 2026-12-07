@@ -247,6 +247,70 @@
           }
         }
       }
+    },
+    "/v1/site/links": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SiteLinkResponse"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/site/highlights": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SiteHighlightResponse"
+                      }
+                    },
+                    "next_cursor": {
+                      "type": "string",
+                      "nullable": true
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1007,7 +1071,13 @@
           },
           "note": {
             "type": "string",
-            "nullable": true
+            "nullable": true,
+            "description": "The owner's private note. Always null for the website's token"
+          },
+          "public_caption": {
+            "type": "string",
+            "nullable": true,
+            "description": "The owner's words for anuragd.me, the only note the site shows"
           },
           "image_url": {
             "type": "string",
@@ -1158,6 +1228,7 @@
           "source",
           "url",
           "note",
+          "public_caption",
           "image_url",
           "drawer",
           "tags",
@@ -1185,6 +1256,107 @@
           "id",
           "created_at",
           "updated_at"
+        ]
+      },
+      "SiteHighlightResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "link"
+            ],
+            "description": "Always link: the passage is in a saved link"
+          },
+          "document_id": {
+            "type": "string",
+            "description": "The link's id (SiteLinkResponse.id)"
+          },
+          "text": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "document_id",
+          "text",
+          "created_at"
+        ]
+      },
+      "SiteLinkResponse": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "site": {
+            "type": "string",
+            "nullable": true
+          },
+          "excerpt": {
+            "type": "string",
+            "nullable": true
+          },
+          "reading_minutes": {
+            "type": "integer",
+            "nullable": true
+          },
+          "read_at": {
+            "type": "string",
+            "nullable": true,
+            "description": "When the owner finished it (ISO 8601)"
+          },
+          "starred_at": {
+            "type": "string",
+            "nullable": true
+          },
+          "image_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "icon_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "public"
+            ],
+            "description": "Always public: only published links are listed"
+          },
+          "public_caption": {
+            "type": "string",
+            "nullable": true,
+            "description": "The owner's words for the site"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "url",
+          "site",
+          "excerpt",
+          "reading_minutes",
+          "read_at",
+          "starred_at",
+          "image_url",
+          "icon_url",
+          "visibility",
+          "public_caption"
         ]
       },
       "SkillResponse": {

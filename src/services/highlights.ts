@@ -18,6 +18,8 @@ export interface HighlightRow {
   title?: string; kind?: string; url?: string | null; site?: string | null;
   // Present once migration 0064 is applied.
   locator?: string | null; highlight_kind?: string | null;
+  // Present once migration 0065 is applied: 1 when the owner put it on anuragd.me.
+  published?: number | null;
 }
 
 function parseLocator(raw: string | null | undefined): unknown {
@@ -31,6 +33,7 @@ export function presentHighlight(row: HighlightRow) {
     note: row.note, color: row.color, created_at: row.created_at, updated_at: row.updated_at,
     ...(row.title !== undefined ? { title: row.title, kind: row.kind, url: row.url ?? null, site: row.site ?? null } : {}),
     ...("highlight_kind" in row ? { locator: parseLocator(row.locator), highlight_kind: row.highlight_kind ?? "highlight" } : {}),
+    ...("published" in row ? { published: row.published === 1 } : {}),
   };
 }
 
@@ -44,8 +47,9 @@ const LEGACY_VISIBLE = "h.deleted_at IS NULL AND d.deleted_at IS NULL";
 // A highlight's own `kind` column is answered as `highlight_kind`: `kind` in a
 // highlight reply has always been the kind of document it is in (link, note…),
 // and a book's highlights say "book" there.
+const PUBLISHED_COLUMN = ", h.published";
 const SELECT = `SELECT h.id, h.document_id, h.text, h.prefix, h.suffix, h.note, h.color, h.created_at, h.updated_at, h.deleted_at,
-  h.locator, h.kind AS highlight_kind,
+  h.locator, h.kind AS highlight_kind${PUBLISHED_COLUMN},
   COALESCE(d.title, b.title) AS title, CASE WHEN b.id IS NOT NULL THEN 'book' ELSE d.kind END AS kind, l.url, l.site
   FROM highlights h
   LEFT JOIN documents d ON d.id = h.document_id
@@ -55,10 +59,22 @@ const VISIBLE = "h.deleted_at IS NULL AND ((d.id IS NOT NULL AND d.deleted_at IS
 
 const beforeBooks = (error: unknown) => error instanceof Error && /no such (table: books|column: (h\.)?(locator|kind))/i.test(error.message);
 
-/** Runs the read with the books-aware query, or the old one while 0064 isn't applied. */
+const beforeSiteReading = (error: unknown) => error instanceof Error && /no such column: (h\.)?published/i.test(error.message);
+
+/** Runs the read with the books-aware query (without `published` while 0065 isn't applied), or the old one while 0064 isn't. */
 async function read<T>(run: (select: string, visible: string) => Promise<T>): Promise<T> {
   try {
     return await run(SELECT, VISIBLE);
+  } catch (error) {
+    if (beforeSiteReading(error)) return read065(run);
+    if (!beforeBooks(error)) throw error;
+    return run(LEGACY_SELECT, LEGACY_VISIBLE);
+  }
+}
+
+async function read065<T>(run: (select: string, visible: string) => Promise<T>): Promise<T> {
+  try {
+    return await run(SELECT.replace(PUBLISHED_COLUMN, ""), VISIBLE);
   } catch (error) {
     if (!beforeBooks(error)) throw error;
     return run(LEGACY_SELECT, LEGACY_VISIBLE);
@@ -157,6 +173,15 @@ export async function updateHighlight(env: Env, id: string, input: Record<string
   const current = await getHighlight(env, id);
   const note = "note" in input ? text(input.note, "note", 5_000) : current.note;
   const color = "color" in input ? text(input.color, "color", 20) : current.color;
+  if ("published" in input) {
+    // Only the owner, from the app, after a two-step confirm. Bookmarks and note-only marks never go on the site.
+    if (typeof input.published !== "boolean") throw new DocumentError("published must be true or false", 400);
+    const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";
+    if (input.published && (kind !== "highlight" || !(current.text ?? "").trim())) {
+      throw new DocumentError("Only a highlighted passage can go on the site", 400);
+    }
+    await env.DB.prepare("UPDATE highlights SET published = ? WHERE id = ?").bind(input.published ? 1 : 0, id).run();
+  }
   if ("locator" in input || "kind" in input) {
     const locator = "locator" in input ? locatorText(input.locator) : current.locator ?? null;
     const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";

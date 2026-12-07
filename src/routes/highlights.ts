@@ -63,6 +63,10 @@ const UpdateHighlight = z.object({
   color: ColorField,
   locator: LocatorField,
   kind: KindField,
+  published: z.boolean().optional().openapi({
+    description: "true puts this passage on anuragd.me, under its link, once the link itself is published. Private (false) by default. "
+      + "Only the owner sends true, after a two-step confirm; agents never do. Never the note. Bookmarks and note-only marks can't be published",
+  }),
 });
 
 // OpenAPI registrations
@@ -81,6 +85,7 @@ const highlightSchema = z.object({
   kind: z.union([documentKindSchema, z.literal("book")]).optional().openapi({ description: "The kind of document it is in; book for a book" }),
   locator: z.object({}).passthrough().nullable().optional().openapi({ description: "Where it is in a book, as the app wrote it; null for an article's" }),
   highlight_kind: z.enum(["highlight", "note", "bookmark"]).optional().openapi({ description: "The mark's own kind (sent as kind)" }),
+  published: z.boolean().optional().openapi({ description: "On anuragd.me (GET /v1/site/highlights) when its link is published too" }),
   url: z.string().nullable().optional().openapi({ description: "Set when the document is a saved link" }),
   site: z.string().nullable().optional(),
 });
@@ -118,7 +123,7 @@ openApiRegistry.registerPath({
   method: "patch",
   path: "/v1/highlights/{id}",
   tags: ["Reading"],
-  summary: "Update a highlight's note, color, locator or kind",
+  summary: "Update a highlight's note, color, locator, kind or published",
   description: "Only the fields sent change; null clears.",
   security: authSecurity,
   request: { params: idParams, body: openApiJsonRequestBody(UpdateHighlight) },

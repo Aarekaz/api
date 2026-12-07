@@ -16,7 +16,7 @@ import {
 } from "../schemas/openapi";
 import { linkReadingSchema, linkSchema } from "../schemas/documents";
 import {
-  fetchArticle, getLink, linkTags, listLinks, markRead, presentLink, readingOf, readingStats, saveLink, saveProgress, setLinkNote, updateLink,
+  fetchArticle, getLink, linkTags, listLinks, markRead, presentLink, readingOf, readingStats, saveLink, saveProgress, setLinkNote, setLinkPublic, updateLink,
   type LinkListState,
 } from "../services/links";
 import { DAY, dateOnly, isDay } from "../utils/date";
@@ -40,7 +40,14 @@ const UpdateLink = z.object({
   state: z.enum(["inbox", "archived"]).optional().openapi({
     description: "archived when finished, inbox to bring it back (the same as POST …/archive and …/unarchive)",
   }),
-  note: z.string().max(20_000).nullable().optional().openapi({ description: "Your note on the article; null clears it" }),
+  note: z.string().max(20_000).nullable().optional().openapi({ description: "Your note on the article; null clears it. Private: never on anuragd.me" }),
+  published: z.boolean().optional().openapi({
+    description: "true puts the link on anuragd.me (its title, site, excerpt, dates, images and public_caption; never the article, note or tags). "
+      + "Only the owner sends true, after a two-step confirm. Agents never do",
+  }),
+  public_caption: z.string().trim().max(1000).nullable().optional().openapi({
+    description: "The owner's words for the site, shown with a published link; null clears it. Two-step confirm, like published",
+  }),
 });
 
 const Progress = z.object({
@@ -85,7 +92,7 @@ const TAG = "Reading";
 apiTags.push({
   name: TAG,
   description: `Read later (saved links, each kept as a Markdown article) and highlights (passages marked while reading, with notes). \
-Private: nothing here is shown on anuragd.me.
+Private by default. A link the owner publishes (\`published: true\`, PATCH /v1/links/{id}) and the highlights in it the owner publishes one by one (PATCH /v1/highlights/{id}) are read by anuragd.me through GET /v1/site/links and /v1/site/highlights, which send only a fixed set of fields. Agents never publish.
 
 **Saving a link.** POST /v1/links { url }. There is one link per URL: saving it again returns the one already saved \
 (and brings it back if it was deleted), so you don't need to look it up first. The article is read after the reply: \
@@ -93,7 +100,7 @@ Private: nothing here is shown on anuragd.me.
 If \`fetch_error\` says the site turned the server away, fetch the page yourself and POST its HTML to /v1/links/{id}/page \
 as { html, url }. POST /v1/capture with only a URL saves it here too.
 
-**Sorting.** PATCH /v1/links/{id} sets \`starred\`, \`tags\` (the whole list), \`title\`, \`note\` or \`state\`. \
+**Sorting.** PATCH /v1/links/{id} sets \`starred\`, \`tags\` (the whole list), \`title\`, \`note\` or \`state\` (and, for the owner only, \`published\` and \`public_caption\`). \
 Archive a link when it has been read (POST …/archive); …/unarchive brings it back. Delete is DELETE /v1/documents/{id} (soft).
 
 **Progress.** PUT /v1/links/{id}/progress is the apps' reading position and reading time. Don't write it unless you are a reader app: \
@@ -101,7 +108,7 @@ Archive a link when it has been read (POST …/archive); …/unarchive brings it
 
 **Highlights.** POST /v1/highlights with \`document_id\` (a saved link's id, or any document's), the exact \`text\`, and \
 \`prefix\` / \`suffix\` (a few words either side) so the app can find it again. GET /v1/highlights?document_id= first to \
-avoid marking the same passage twice. PATCH changes only \`note\` and \`color\`.`,
+avoid marking the same passage twice. PATCH changes \`note\`, \`color\`, \`locator\` and \`kind\` (and, for the owner only, \`published\`).`,
 });
 const idParams = z.object({ id: z.string().openapi({ description: "The link's document id" }) });
 const fullLink = linkSchema.required({ body: true });
@@ -165,7 +172,7 @@ openApiRegistry.registerPath({
   method: "patch",
   path: "/v1/links/{id}",
   tags: [TAG],
-  summary: "Update a link (star, tags, title, state, note)",
+  summary: "Update a link (star, tags, title, state, note, published, public caption)",
   security: authSecurity,
   request: { params: idParams, body: openApiJsonRequestBody(UpdateLink) },
   responses: structuredOkResponses(linkSchema.omit({ body: true })),
@@ -283,7 +290,7 @@ app.get("/:id", async (c) => {
   return c.json(presentLink(await getLink(c.env, c.req.param("id")), true));
 });
 
-/** PATCH /v1/links/:id { starred?, tags?, title?, state?, note? } */
+/** PATCH /v1/links/:id { starred?, tags?, title?, state?, note?, published?, public_caption? } */
 app.patch("/:id", async (c) => {
   const id = c.req.param("id");
   const input = await body(c, UpdateLink);
@@ -295,6 +302,9 @@ app.patch("/:id", async (c) => {
     await markRead(c.env, id, input.state === "archived");
   }
   if (input.note !== undefined) await setLinkNote(c.env, id, input.note);
+  if (input.published !== undefined || input.public_caption !== undefined) {
+    await setLinkPublic(c.env, id, { published: input.published, public_caption: input.public_caption });
+  }
   return c.json(presentLink(await getLink(c.env, id)));
 });
 

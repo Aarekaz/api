@@ -243,6 +243,7 @@ export const shelfItemBaseSchema = z.object({
   source: z.string().optional(),
   url: z.string().url().optional(),
   note: z.string().optional(),
+  public_caption: z.string().trim().max(1000).optional(),
   image_url: z.string().url().optional(),
   drawer: z.string().optional(),
   tags: shelfTagsSchema.optional(),

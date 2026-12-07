@@ -68,14 +68,14 @@ describe("shelf: what the website sees stays the same", () => {
     expect(titles(shows)).toEqual(["Severance"]);
   });
 
-  it("keeps the item shape: no new fields on shelf items", async () => {
+  it("keeps the item shape: no new fields on shelf items but public_caption (0065, the site's caption)", async () => {
     const { call, send } = setup();
     await seed(send);
     const [book] = (await (await call("/v1/shelf?type=book")).json()) as Item[];
     expect(Object.keys(book).sort()).toEqual([
       "apple_books_id", "author", "completed_at", "cover_override_url", "created_at", "date_added", "display_order",
       "drawer", "favorite_rank", "goodreads_id", "id", "image_url", "isbn", "last_watched_at", "metadata", "note",
-      "progress_current", "progress_total", "progress_unit", "published", "quote", "rating", "rating_scale",
+      "progress_current", "progress_total", "progress_unit", "public_caption", "published", "quote", "rating", "rating_scale",
       "shelf_group", "showcase", "source", "spine_image_url", "started_at", "status", "tags", "title", "type",
       "updated_at", "url",
     ]);

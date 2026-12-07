@@ -496,7 +496,7 @@ describe("book highlights in the one highlights list", () => {
   });
 
   it("reads and writes articles' highlights as before while 0064 isn't applied", async () => {
-    const { send } = setup({ migrations: allMigrations().filter((name) => !name.startsWith("0064")) });
+    const { send } = setup({ migrations: allMigrations().filter((name) => name < "0064") });
     const doc = await (await send("/v1/documents", "POST", { title: "Old", body: "Text to mark." })).json() as { id: string };
     const created = await send("/v1/highlights", "POST", { document_id: doc.id, text: "Text" });
     expect(created.status).toBe(201);

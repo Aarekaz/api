@@ -15,7 +15,7 @@ import type { Env } from "../types/env";
  */
 
 const SHELF = ["/shelf", "/shelf/books", "/shelf/movies", "/shelf/shows", "/shelf/quotes",
-  "/shelf/links", "/shelf/visuals", "/shelf/wallpapers"];
+  "/shelf/links", "/shelf/visuals", "/shelf/wallpapers", "/shelf/margins"];
 
 const WRITES = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -30,6 +30,8 @@ export function pagesFor(method: string, path: string): string[] {
   if (under("/v1/posts")) return ["/", "/blog"];
   if (under("/v1/shelf") || under("/v1/site/shelf-sections") || under("/v1/settings")) return SHELF;
   if (under("/v1/photos")) return ["/photography"];
+  // A link or a passage put on (or taken off) the site, or its caption: the reading log on /shelf/links.
+  if (method === "PATCH" && /^\/v1\/(links|highlights)\/[^/]+$/.test(p)) return ["/shelf/links"];
   if (under("/v1/uses")) return ["/uses"];
   if (under("/v1/experience") || under("/v1/education") || under("/v1/skills")) return ["/resume"];
   // Publishing or unpublishing writing changes the blog list and home.

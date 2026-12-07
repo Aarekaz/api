@@ -20,6 +20,7 @@ import { getTmdbMedia, normalizeTmdbMediaType, searchTmdbMedia, type TmdbCandida
 import { getTag, mergeTags } from "../utils/tags";
 import { isJsonRecord, normalizeTmdbMetadata, shouldReplaceShelfImage } from "../services/shelf-enrich";
 import diaryRoute from "./shelf-diary";
+import { isSiteCaller } from "../middleware/auth";
 import {
   openApiRegistry,
   genericObjectSchema,
@@ -54,6 +55,7 @@ const shelfPatchObject = shelfItemBaseSchema
   .extend({
     author: clearable.author.unwrap().nullable(),
     note: clearable.note.unwrap().nullable(),
+    public_caption: clearable.public_caption.unwrap().nullable(),
     rating: clearable.rating.unwrap().nullable(),
     rating_scale: clearable.rating_scale.unwrap().nullable(),
     started_at: clearable.started_at.unwrap().nullable(),
@@ -199,7 +201,9 @@ const shelfFieldDocs = {
   author: "Book author, or who said the quote",
   source: "For a quote or link: where it is from (a book, a site)",
   url: "For a link: the page. Otherwise optional",
-  note: "The owner's own note on it",
+  note: "The owner's own private note on it. Never shown on anuragd.me, even on a published item",
+  public_caption: "The owner's words for anuragd.me, shown under a published item: the only note the site shows. "
+    + "Only the owner writes it, after a two-step confirm (it appears on the site). A PUT without it keeps what is stored; PATCH null clears it",
   image_url: "Cover or poster: a public image link, stored as given",
   drawer: "Which shelf section a movie or show sits in on the site: movies or shows. Leave it out otherwise",
   tags: "A list of strings. Lookups add key:value tags like \"tmdb_id:603\" and \"year:1999\"",
@@ -386,9 +390,12 @@ app.get("/", async (c) => {
   const rows = await c.env.DB.prepare(sql)
     .bind(...filters.params, limit, offset)
     .all();
-  const results = (rows.results ?? []).map((row) =>
-    normalizeShelfItem(row as JsonRecord)
-  );
+  // The website's token never gets the owner's private note; public_caption is what it shows.
+  const site = isSiteCaller(c);
+  const results = (rows.results ?? []).map((row) => {
+    const item = normalizeShelfItem(row as JsonRecord);
+    return site ? { ...item, note: null } : item;
+  });
   return c.json(results);
 });
 
@@ -509,15 +516,17 @@ app.post("/", async (c) => {
 
   const createdAt = nowIso();
   const dateAdded = validation.data.date_added ?? createdAt;
+  // public_caption (0065) is written only when sent, so a body without it works before the migration.
+  const caption = validation.data.public_caption !== undefined;
   const insert = await c.env.DB.prepare(
     `INSERT INTO shelf_items (
       type, title, quote, author, source, url, note, image_url, drawer, tags_json, date_added, published,
       status, rating, rating_scale, started_at, completed_at, last_watched_at, progress_current, progress_total,
       progress_unit, favorite_rank, showcase, metadata_json,
       shelf_group, display_order, cover_override_url, spine_image_url, goodreads_id, isbn, apple_books_id,
-      created_at, updated_at
+      created_at, updated_at${caption ? ", public_caption" : ""}
     )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${caption ? ", ?" : ""})`
   )
     .bind(
       validation.data.type,
@@ -535,7 +544,8 @@ app.post("/", async (c) => {
       ...shelfStateParams(validation.data),
       ...shelfControlParams(validation.data),
       createdAt,
-      createdAt
+      createdAt,
+      ...(caption ? [validation.data.public_caption || null] : [])
     )
     .run();
 
@@ -554,9 +564,11 @@ app.put("/:id", async (c) => {
   }
 
   const updatedAt = nowIso();
+  // Like published, a PUT without public_caption keeps the stored one (and works before 0065).
+  const caption = validation.data.public_caption !== undefined;
   const result = await c.env.DB.prepare(
     `UPDATE shelf_items
-     SET type = ?, title = ?, quote = ?, author = ?, source = ?, url = ?, note = ?, image_url = ?, drawer = ?, tags_json = ?, date_added = ?, published = COALESCE(?, published),
+     SET ${caption ? "public_caption = ?, " : ""}type = ?, title = ?, quote = ?, author = ?, source = ?, url = ?, note = ?, image_url = ?, drawer = ?, tags_json = ?, date_added = ?, published = COALESCE(?, published),
        status = ?, rating = ?, rating_scale = ?, started_at = ?, completed_at = ?, last_watched_at = ?, progress_current = ?, progress_total = ?,
        progress_unit = ?, favorite_rank = ?, showcase = ?, metadata_json = ?,
        shelf_group = ?, display_order = ?, cover_override_url = ?, spine_image_url = ?, goodreads_id = ?, isbn = ?, apple_books_id = ?,
@@ -564,6 +576,7 @@ app.put("/:id", async (c) => {
      WHERE id = ?`
   )
     .bind(
+      ...(caption ? [validation.data.public_caption || null] : []),
       validation.data.type,
       validation.data.title ?? null,
       validation.data.quote ?? null,
@@ -629,6 +642,7 @@ app.patch("/:id", async (c) => {
     source: true,
     url: true,
     note: true,
+    public_caption: { to: (value) => (typeof value === "string" && value.trim() ? value.trim() : null) },
     image_url: true,
     drawer: true,
     tags: { column: "tags_json", to: mapJsonField },
