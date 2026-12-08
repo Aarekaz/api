@@ -166,7 +166,9 @@ export async function createHighlight(env: Env, input: Record<string, unknown>, 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(...values, locator, kind ?? "highlight").run();
   }
-  if ((kind ?? "highlight") === "highlight" && passage?.trim()) await followFeaturedLink(env, id, documentId);
+  // Imports (a `created_at` from elsewhere) never follow: the switch is for passages marked from now on.
+  const imported = typeof input.created_at === "string";
+  if (!imported && (kind ?? "highlight") === "highlight" && passage?.trim()) await followFeaturedLink(env, id, documentId);
   return getHighlight(env, id);
 }
 
@@ -182,7 +184,11 @@ async function followFeaturedLink(env: Env, id: string, documentId: string) {
          AND EXISTS (SELECT 1 FROM links WHERE document_id = ? AND published = 1 AND share_new_highlights = 1)`,
     ).bind(id, documentId).run();
   } catch (error) {
-    if (!(error instanceof Error && /no such column: (published|share_new_highlights)/i.test(error.message))) throw error;
+    // The highlight is saved either way; failing here would 500 after the row exists and a
+    // retry would duplicate it. Staying private is the safe side, so it's only logged.
+    if (!(error instanceof Error && /no such column: (published|share_new_highlights)/i.test(error.message))) {
+      console.error("featured: couldn't follow a featured link", error);
+    }
   }
 }
 

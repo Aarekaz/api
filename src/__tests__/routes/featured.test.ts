@@ -125,6 +125,21 @@ describe("a featured article's switches", () => {
     await call("/v1/links/b", "PATCH", { share_new_highlights: true });
     const unfeatured = await json<{ published: boolean }>(await call("/v1/highlights", "POST", { document_id: "b", text: "On B" }));
     expect(unfeatured.published).toBe(false);
+
+    // An import keeps its own date and never follows: the switch is for passages marked from now on.
+    const imported = await json<{ published: boolean }>(await call("/v1/highlights", "POST",
+      { document_id: "a", text: "From Readwise", created_at: "2025-06-01T00:00:00.000Z" }));
+    expect(imported.published).toBe(false);
+  });
+
+  it("lists only highlighted passages, as the site shows them", async () => {
+    await call("/v1/links/a", "PATCH", { published: true });
+    const mark = await json<{ id: string }>(await call("/v1/highlights", "POST", { document_id: "a", text: "Kept passage" }));
+    await call(`/v1/highlights/${mark.id}`, "PATCH", { published: true });
+    // A passage turned into a note after it went up: the site hides it, so the list does too.
+    d1.db.prepare("UPDATE highlights SET kind = 'note' WHERE id = ?").run(mark.id);
+    const list = await json<{ items: { kind: string; id: string }[] }>(await call("/v1/featured?kind=passage"));
+    expect(list.items.map((i) => i.id)).not.toContain(mark.id);
   });
 
   it("never sends notes to the website, shared or not (its contract has no note yet)", async () => {

@@ -22,7 +22,8 @@ export interface FeaturedRow {
 }
 
 // Each part names the same eight columns, so any one of them reads alone (?kind=).
-// The list sorts by featured_at, else by when the thing was added.
+// The list sorts by featured_at, else by when the thing was added; datetime() puts ISO
+// stamps, "YYYY-MM-DD HH:MM:SS" and bare dates on one clock before comparing.
 const PARTS: Record<FeaturedKind, string> = {
   link: `SELECT 'link' AS kind, d.id AS id, 'link' AS type, d.title AS title, l.site AS subtitle,
       json_extract(d.frontmatter_json, '$.image') AS image_url, f.featured_at AS featured_at, d.created_at AS added_at
@@ -33,7 +34,8 @@ const PARTS: Record<FeaturedKind, string> = {
       f.featured_at AS featured_at, h.created_at AS added_at
     FROM highlights h JOIN links l ON l.document_id = h.document_id JOIN documents d ON d.id = h.document_id
     LEFT JOIN featured f ON f.kind = 'passage' AND f.ref = h.id
-    WHERE h.published = 1 AND h.deleted_at IS NULL AND l.published = 1 AND d.deleted_at IS NULL`,
+    WHERE h.published = 1 AND h.deleted_at IS NULL AND COALESCE(h.kind, 'highlight') = 'highlight' AND trim(h.text) <> ''
+      AND l.published = 1 AND d.deleted_at IS NULL AND d.kind = 'link'`,
   shelf: `SELECT 'shelf' AS kind, CAST(s.id AS TEXT) AS id, s.type AS type, COALESCE(s.title, s.quote) AS title,
       COALESCE(s.author, s.source) AS subtitle, COALESCE(s.cover_override_url, s.image_url) AS image_url,
       f.featured_at AS featured_at, COALESCE(s.created_at, s.date_added) AS added_at
@@ -53,7 +55,7 @@ const PARTS: Record<FeaturedKind, string> = {
 export async function listFeatured(env: Env, kinds: readonly FeaturedKind[] = FEATURED_KINDS): Promise<FeaturedRow[]> {
   const sql = kinds.map((kind) => PARTS[kind]).join("\nUNION ALL\n");
   const { results } = await env.DB.prepare(
-    `SELECT * FROM (${sql}) ORDER BY COALESCE(featured_at, added_at) DESC, id DESC`,
+    `SELECT * FROM (${sql}) ORDER BY datetime(COALESCE(featured_at, added_at)) DESC, id DESC`,
   ).all<FeaturedRow>();
   return results ?? [];
 }
