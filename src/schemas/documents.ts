@@ -87,6 +87,8 @@ export const linkSchema = z.object({
   note_updated_at: z.string().nullable(),
   published: z.boolean().openapi({ description: "On anuragd.me (GET /v1/site/links). False until the owner publishes it" }),
   public_caption: z.string().nullable().openapi({ description: "The owner's words for the site, shown with a published link" }),
+  share_notes: z.boolean().openapi({ description: "anuragd.me shows the owner's note and the notes on its published passages" }),
+  share_new_highlights: z.boolean().openapi({ description: "Passages added later go up with it, without asking again" }),
   body: z.string().optional().openapi({ description: "The article as Markdown; only on single-link responses" }),
 });
 

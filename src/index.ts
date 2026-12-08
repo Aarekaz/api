@@ -60,6 +60,7 @@ import recipesRoute from "./routes/recipes";
 import sectionsRoute from "./routes/sections";
 import siteRoute from "./routes/site";
 import siteReadingRoute from "./routes/site-reading";
+import featuredRoute from "./routes/featured";
 import { maybeRunVaultBackup } from "./services/backup";
 import { isOAuthSweepTick, pruneOAuthStates } from "./services/oauth-states";
 import { siteRefresh } from "./middleware/site-refresh";
@@ -215,6 +216,7 @@ app.route("/v1/sections", sectionsRoute);
 app.route("/v1/site", siteRoute);
 // GET /v1/site/links and /v1/site/highlights: the reading anuragd.me shows (published rows, fixed fields).
 app.route("/v1/site", siteReadingRoute);
+app.route("/v1/featured", featuredRoute);
 app.route("/v1/admin", adminRoute);
 app.route("/v1/crowd", crowdRoute); // public — un-gated via AUTH_SKIP_PATHS
 

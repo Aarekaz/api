@@ -28,7 +28,7 @@ import { DAY, dateOnly, isDay } from "../utils/date";
 
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Links request");
 
-const STATES = ["unread", "read", "starred", "all", "inbox", "archived"] as const;
+const STATES = ["unread", "read", "starred", "all", "inbox", "archived", "featured"] as const;
 const Tag = z.string().trim().max(40).transform((t) => t.replace(/^#+/, "").toLowerCase());
 
 const UpdateLink = z.object({
@@ -47,6 +47,12 @@ const UpdateLink = z.object({
   }),
   public_caption: z.string().trim().max(1000).nullable().optional().openapi({
     description: "The owner's words for the site, shown with a published link; null clears it. Two-step confirm, like published",
+  }),
+  share_notes: z.boolean().optional().openapi({
+    description: "true lets anuragd.me show the owner's note on a published link and the notes on its published passages. Owner only, in the same two-step confirm",
+  }),
+  share_new_highlights: z.boolean().optional().openapi({
+    description: "true publishes passages added later to this published link without asking again. Owner only, in the same two-step confirm",
   }),
 });
 
@@ -121,7 +127,7 @@ openApiRegistry.registerPath({
   security: authSecurity,
   request: {
     query: z.object({
-      state: z.enum(STATES).optional().openapi({ description: "inbox, archived, starred or all (default); unread/read are older names" }),
+      state: z.enum(STATES).optional().openapi({ description: "inbox, archived, starred, featured (on anuragd.me) or all (default); unread/read are older names" }),
       tag: z.string().optional(),
       limit: z.coerce.number().int().min(1).max(2000).optional().openapi({ description: "Default 500" }),
       cursor: cursorQuery,
@@ -302,8 +308,12 @@ app.patch("/:id", async (c) => {
     await markRead(c.env, id, input.state === "archived");
   }
   if (input.note !== undefined) await setLinkNote(c.env, id, input.note);
-  if (input.published !== undefined || input.public_caption !== undefined) {
-    await setLinkPublic(c.env, id, { published: input.published, public_caption: input.public_caption });
+  if (input.published !== undefined || input.public_caption !== undefined
+    || input.share_notes !== undefined || input.share_new_highlights !== undefined) {
+    await setLinkPublic(c.env, id, {
+      published: input.published, public_caption: input.public_caption,
+      share_notes: input.share_notes, share_new_highlights: input.share_new_highlights,
+    });
   }
   return c.json(presentLink(await getLink(c.env, id)));
 });

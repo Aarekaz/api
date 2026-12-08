@@ -166,7 +166,24 @@ export async function createHighlight(env: Env, input: Record<string, unknown>, 
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(...values, locator, kind ?? "highlight").run();
   }
+  if ((kind ?? "highlight") === "highlight" && passage?.trim()) await followFeaturedLink(env, id, documentId);
   return getHighlight(env, id);
+}
+
+/**
+ * A passage marked in an article that's on anuragd.me goes up with it when the
+ * owner said so in the review ("Share new highlights as I add them"): that one
+ * confirm covers it. Nothing happens before 0066, or when the switch is off.
+ */
+async function followFeaturedLink(env: Env, id: string, documentId: string) {
+  try {
+    await env.DB.prepare(
+      `UPDATE highlights SET published = 1 WHERE id = ?
+         AND EXISTS (SELECT 1 FROM links WHERE document_id = ? AND published = 1 AND share_new_highlights = 1)`,
+    ).bind(id, documentId).run();
+  } catch (error) {
+    if (!(error instanceof Error && /no such column: (published|share_new_highlights)/i.test(error.message))) throw error;
+  }
 }
 
 export async function updateHighlight(env: Env, id: string, input: Record<string, unknown>, now = new Date()): Promise<HighlightRow> {

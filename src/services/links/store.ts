@@ -12,6 +12,8 @@ export interface LinkRow extends DocumentRow {
   progress_device: string | null; opened_at: string | null; note: string | null; note_updated_at: string | null;
   // On anuragd.me (0065): absent while the migration isn't applied.
   published?: number | null; public_caption?: string | null;
+  // Featured (0066): absent while the migration isn't applied.
+  share_notes?: number | null; share_new_highlights?: number | null;
 }
 
 function meta(row: { frontmatter_json: string | null }): { image?: string; icon?: string; starred_at?: string; tags?: string[] } {
@@ -33,19 +35,22 @@ export function presentLink(row: LinkRow, includeBody = false) {
     progress_updated_at: row.progress_updated_at ?? null, progress_device: row.progress_device ?? null,
     opened_at: row.opened_at ?? null, note: row.note ?? null, note_updated_at: row.note_updated_at ?? null,
     published: row.published === 1, public_caption: row.public_caption ?? null,
+    share_notes: row.share_notes === 1, share_new_highlights: row.share_new_highlights === 1,
     ...(includeBody ? { body: row.body } : {}),
   };
 }
 
-// l.published and l.public_caption arrive with 0065; until it is applied the reads drop them (withPublic).
+// l.published and l.public_caption arrive with 0065, the featured columns with 0066; until
+// they are applied the reads drop them (withPublic).
 const PUBLIC_COLUMNS = ", l.published, l.public_caption";
-const SELECT = `SELECT d.*${PUBLIC_COLUMNS}, l.url, l.site, l.excerpt, l.reading_minutes, l.read_at, l.fetched_at, l.fetch_error,
+const FEATURED_COLUMNS = ", l.share_notes, l.share_new_highlights";
+const SELECT = `SELECT d.*${PUBLIC_COLUMNS}${FEATURED_COLUMNS}, l.url, l.site, l.excerpt, l.reading_minutes, l.read_at, l.fetched_at, l.fetch_error,
   r.progress, r.progress_anchor, r.progress_updated_at, r.progress_device, r.opened_at, r.note, r.note_updated_at
   FROM links l JOIN documents d ON d.id = l.document_id
   LEFT JOIN link_reading r ON r.document_id = l.document_id`;
 
 /** The same, without the article body: lists never show it, and bodies are most of the bytes. */
-const LIST_SELECT = `SELECT d.id${PUBLIC_COLUMNS}, d.kind, d.folder, d.title, d.slug, d.frontmatter_json, d.visibility, d.status, d.post_id,
+const LIST_SELECT = `SELECT d.id${PUBLIC_COLUMNS}${FEATURED_COLUMNS}, d.kind, d.folder, d.title, d.slug, d.frontmatter_json, d.visibility, d.status, d.post_id,
   d.source, d.created_at, d.updated_at, d.version, d.deleted_at,
   l.url, l.site, l.excerpt, l.reading_minutes, l.read_at, l.fetched_at, l.fetch_error,
   r.progress, r.progress_anchor, r.progress_updated_at, r.progress_device, r.opened_at, r.note, r.note_updated_at
@@ -53,14 +58,16 @@ const LIST_SELECT = `SELECT d.id${PUBLIC_COLUMNS}, d.kind, d.folder, d.title, d.
   LEFT JOIN link_reading r ON r.document_id = l.document_id`;
 
 const beforeSiteReading = (error: unknown) => error instanceof Error && /no such column: l\.(published|public_caption)/i.test(error.message);
+const beforeFeatured = (error: unknown) => error instanceof Error && /no such column: l\.(share_notes|share_new_highlights)/i.test(error.message);
 
-/** Runs a read with the 0065 columns, or without them while the migration isn't applied. */
+/** Runs a read with the 0065 and 0066 columns, or without the ones whose migration isn't applied. */
 async function withPublic<T>(sql: string, run: (sql: string) => Promise<T>): Promise<T> {
   try {
     return await run(sql);
   } catch (error) {
+    if (beforeFeatured(error)) return withPublic(sql.replace(FEATURED_COLUMNS, ""), run);
     if (!beforeSiteReading(error)) throw error;
-    return run(sql.replace(PUBLIC_COLUMNS, ""));
+    return run(sql.replace(FEATURED_COLUMNS, "").replace(PUBLIC_COLUMNS, ""));
   }
 }
 
@@ -70,7 +77,7 @@ export async function getLink(env: Env, id: string): Promise<LinkRow> {
   return row;
 }
 
-export type LinkListState = "unread" | "read" | "starred" | "all" | "inbox" | "archived";
+export type LinkListState = "unread" | "read" | "starred" | "all" | "inbox" | "archived" | "featured";
 
 /**
  * Saved links, newest first: `limit + 1` of them, so the caller can tell another page follows.
@@ -79,7 +86,8 @@ export type LinkListState = "unread" | "read" | "starred" | "all" | "inbox" | "a
 export async function listLinks(env: Env, state: LinkListState = "all", limit = 500, tag?: string, after?: [string, string] | null): Promise<LinkRow[]> {
   const filter = state === "unread" || state === "inbox" ? " AND l.read_at IS NULL"
     : state === "read" || state === "archived" ? " AND l.read_at IS NOT NULL"
-    : state === "starred" ? " AND json_extract(d.frontmatter_json, '$.starred_at') IS NOT NULL" : "";
+    : state === "starred" ? " AND json_extract(d.frontmatter_json, '$.starred_at') IS NOT NULL"
+    : state === "featured" ? " AND l.published = 1" : "";
   const tagFilter = tag ? " AND EXISTS (SELECT 1 FROM json_each(COALESCE(json_extract(d.frontmatter_json, '$.tags'), '[]')) t WHERE t.value = ?)" : "";
   const binds: unknown[] = tag ? [tag.trim().toLowerCase()] : [];
   const afterFilter = after ? " AND (d.created_at < ? OR (d.created_at = ? AND d.id < ?))" : "";
@@ -107,11 +115,15 @@ export async function linkTags(env: Env): Promise<Array<{ tag: string; count: nu
  * fields sent change; a caption of null or "" clears it. The app asks twice
  * before it sends `published: true`.
  */
-export async function setLinkPublic(env: Env, id: string, input: { published?: boolean; public_caption?: string | null }) {
+export async function setLinkPublic(env: Env, id: string, input: {
+  published?: boolean; public_caption?: string | null; share_notes?: boolean; share_new_highlights?: boolean;
+}) {
   const sets: string[] = [];
   const binds: unknown[] = [];
   if (input.published !== undefined) { sets.push("published = ?"); binds.push(input.published ? 1 : 0); }
   if (input.public_caption !== undefined) { sets.push("public_caption = ?"); binds.push(input.public_caption?.trim() || null); }
+  if (input.share_notes !== undefined) { sets.push("share_notes = ?"); binds.push(input.share_notes ? 1 : 0); }
+  if (input.share_new_highlights !== undefined) { sets.push("share_new_highlights = ?"); binds.push(input.share_new_highlights ? 1 : 0); }
   if (!sets.length) return;
   await env.DB.prepare(`UPDATE links SET ${sets.join(", ")} WHERE document_id = ?`).bind(...binds, id).run();
 }
