@@ -193,6 +193,24 @@ export function trimToArticle(lines: string[]) {
   lines.splice(0, start);
 }
 
+/**
+ * The page's longest run of text in one table cell or div (with no cell or div inside it), split into
+ * paragraphs at blank lines. Null when nothing there is long enough to be an article.
+ */
+export function breakSeparated(html: string, base: string): string[] | null {
+  const blocks = [
+    ...html.matchAll(/<td\b[^>]*>((?:(?!<\/?td\b)[\s\S])*?)<\/td>/gi),
+    ...html.matchAll(/<div\b[^>]*>((?:(?!<\/?div\b)[\s\S])*?)<\/div>/gi),
+  ].map((m) => m[1]);
+  const best = blocks.sort((a, b) => plain(b).length - plain(a).length)[0];
+  if (!best || plain(best).length < 1500) return null;
+  return best
+    .replace(/<img\b[^>]*>/gi, "")
+    .split(/(?:<br\s*\/?>\s*){2,}|<\/?p\b[^>]*>/i)
+    .map((part) => inline(part, base))
+    .filter((text) => text.length >= 2);
+}
+
 /** The readable part of a page as Markdown: headings, paragraphs, lists, quotes, code. */
 export function extractArticle(html: string, url: string): Article {
   const meta = metaTags(html);
@@ -261,6 +279,13 @@ export function extractArticle(html: string, url: string): Article {
     else if (tag === "li") lines.push(`${bullet}${text}`);
     else if (tag === "blockquote") lines.push(`> ${text}`);
     else lines.push(text);
+  }
+  // Old hand-made pages (paulgraham.com) have no paragraphs at all: the essay is one block of text split
+  // by blank lines (<br><br>), so the pass above finds only the menu's images. Read that block instead.
+  const proseWords = (ls: string[]) => ls.filter((l) => !l.startsWith("![")).join(" ").split(/\s+/).filter(Boolean).length;
+  if (proseWords(lines) < 150) {
+    const fallback = breakSeparated(scope, url);
+    if (fallback && proseWords(fallback) > proseWords(lines) * 2) lines.splice(0, lines.length, ...fallback);
   }
   for (let i = lines.length - 1; i >= 0; i--) if (isBoilerplate(lines[i])) lines.splice(i, 1);
   trimToArticle(lines);
