@@ -5,7 +5,7 @@ import { allMigrations, testD1, type TestD1 } from "../helpers/d1";
 import { requireAuth } from "../../middleware/auth";
 import linksRoute from "../../routes/links";
 import highlightsRoute from "../../routes/highlights";
-import featuredRoute from "../../routes/featured";
+import featuredRoute, { compound, MAX_COMPOUND_TERMS } from "../../routes/featured";
 import siteReadingRoute from "../../routes/site-reading";
 
 // Featured: one list of what's on anuragd.me (owner only), when each thing went
@@ -173,5 +173,29 @@ describe("before 0066 is applied", () => {
     expect((await call("/v1/links/a", "PATCH", { published: true })).status).toBe(200);
     const h = await json<{ published: boolean }>(await call("/v1/highlights", "POST", { document_id: "a", text: "New" }));
     expect(h.published).toBe(false);
+  });
+});
+
+describe("compound", () => {
+  // D1 refuses a compound SELECT with more terms than SQLite's local default allows,
+  // so six kinds in one UNION failed live while passing here.
+  const terms = (sql: string) => {
+    let depth = 0;
+    const counts: number[] = [1];
+    for (const token of sql.match(/\(|\)|UNION ALL/g) ?? []) {
+      if (token === "(") { depth++; counts[depth] = 1; }
+      else if (token === ")") { depth--; }
+      else counts[depth]++;
+    }
+    return counts;
+  };
+
+  it("never puts more terms in one compound than D1 takes", () => {
+    for (let n = 1; n <= 12; n++) {
+      const parts = Array.from({ length: n }, (_, i) => `SELECT ${i}`);
+      const sql = compound(parts);
+      expect(Math.max(...terms(sql))).toBeLessThanOrEqual(MAX_COMPOUND_TERMS);
+      expect(sql.match(/SELECT \d+/g)).toHaveLength(n);
+    }
   });
 });

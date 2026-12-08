@@ -51,9 +51,22 @@ const PARTS: Record<FeaturedKind, string> = {
     FROM posts p WHERE p.published_at IS NOT NULL`,
 };
 
+/** Most UNION terms D1 takes in one compound SELECT (SQLite's own default is 500). */
+export const MAX_COMPOUND_TERMS = 3;
+
+/** Joins the parts with UNION ALL, nesting them in groups so no compound has more than D1 takes. */
+export function compound(parts: readonly string[]): string {
+  if (parts.length <= MAX_COMPOUND_TERMS) return parts.join("\nUNION ALL\n");
+  const groups: string[] = [];
+  for (let i = 0; i < parts.length; i += MAX_COMPOUND_TERMS) {
+    groups.push(`SELECT * FROM (${parts.slice(i, i + MAX_COMPOUND_TERMS).join("\nUNION ALL\n")})`);
+  }
+  return compound(groups);
+}
+
 /** Everything public, or one kind of it, newest featured first. */
 export async function listFeatured(env: Env, kinds: readonly FeaturedKind[] = FEATURED_KINDS): Promise<FeaturedRow[]> {
-  const sql = kinds.map((kind) => PARTS[kind]).join("\nUNION ALL\n");
+  const sql = compound(kinds.map((kind) => PARTS[kind]));
   const { results } = await env.DB.prepare(
     `SELECT * FROM (${sql}) ORDER BY datetime(COALESCE(featured_at, added_at)) DESC, id DESC`,
   ).all<FeaturedRow>();
