@@ -211,6 +211,38 @@ export function breakSeparated(html: string, base: string): string[] | null {
     .filter((text) => text.length >= 2);
 }
 
+const BLOCK_TAG = /<\/?(?:div|section|p|ul|ol|blockquote|tr|table|main|article|figure|dl|dt|dd)\b[^>]*>/gi;
+const TEX_MATH = /<math\b[\s\S]*?<annotation\b[^>]*encoding=["']application\/x-tex["'][^>]*>([\s\S]*?)<\/annotation>[\s\S]*?<\/math>/gi;
+
+/**
+ * A page built of <div>s (Notion, many app-made blogs), read as its blocks in order: every block-level
+ * tag ends a paragraph, headings keep their level, list items their dash, images their place, and maths
+ * (MathML) becomes its TeX. Null when the blocks hold too little text to be an article.
+ */
+export function divBlocks(html: string, base: string): string[] | null {
+  const cut = "\u0000";
+  const marked = html
+    .replace(TEX_MATH, (_, tex: string) => ` $${decodeEntities(tex).trim()}$ `)
+    .replace(/<math\b[\s\S]*?<\/math>/gi, (m) => ` ${plain(m)} `)
+    .replace(/<h([1-6])\b[^>]*>/gi, (_, n: string) => `${cut}${"#".repeat(Number(n))} `)
+    .replace(/<\/h[1-6]>/gi, cut)
+    .replace(/<li\b[^>]*>/gi, `${cut}- `)
+    .replace(/<\/li>/gi, cut)
+    .replace(BLOCK_TAG, cut)
+    .replace(/(?:<br\s*\/?>\s*){2,}/gi, cut);
+  const lines: string[] = [];
+  for (const piece of marked.split(cut)) {
+    const image = piece.trim().match(/^!\[[^\]]*\]\([^)]+\)$/);
+    if (image) { lines.push(image[0]); continue; }
+    const head = piece.match(/^(#{1,6} |- )/)?.[1] ?? "";
+    const text = inline(piece.slice(head.length), base);
+    if (text.length < 2) continue;
+    lines.push(head + text);
+  }
+  const words = lines.filter((l) => !l.startsWith("![")).join(" ").split(/\s+/).filter(Boolean).length;
+  return words >= 150 ? lines : null;
+}
+
 /** The readable part of a page as Markdown: headings, paragraphs, lists, quotes, code. */
 export function extractArticle(html: string, url: string): Article {
   const meta = metaTags(html);
@@ -283,8 +315,12 @@ export function extractArticle(html: string, url: string): Article {
   // Old hand-made pages (paulgraham.com) have no paragraphs at all: the essay is one block of text split
   // by blank lines (<br><br>), so the pass above finds only the menu's images. Read that block instead.
   const proseWords = (ls: string[]) => ls.filter((l) => !l.startsWith("![")).join(" ").split(/\s+/).filter(Boolean).length;
+  // Pages built in the browser (Notion, many app-made blogs) have no paragraphs either: every line is a
+  // <div>. Read those as their blocks, in order. Both fallbacks run only when the pass above found little.
   if (proseWords(lines) < 150) {
-    const fallback = breakSeparated(scope, url);
+    const fallback = [breakSeparated(scope, url), divBlocks(withImages, url)]
+      .filter((f): f is string[] => f !== null)
+      .sort((a, b) => proseWords(b) - proseWords(a))[0];
     if (fallback && proseWords(fallback) > proseWords(lines) * 2) lines.splice(0, lines.length, ...fallback);
   }
   for (let i = lines.length - 1; i >= 0; i--) if (isBoilerplate(lines[i])) lines.splice(i, 1);
