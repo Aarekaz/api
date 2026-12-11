@@ -10,6 +10,7 @@
 //   fetch.ts        saving a link and fetching its page
 //   state.ts        progress, read, stars, tags, title, note
 //   stats.ts        reading over time
+//   files.ts        PDFs shared as files, and moving a PDF to Books
 //
 // Callers import from here; the modules import each other directly.
 
@@ -20,3 +21,4 @@ export * from "./store";
 export * from "./fetch";
 export * from "./state";
 export * from "./stats";
+export * from "./files";

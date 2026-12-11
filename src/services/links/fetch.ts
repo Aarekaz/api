@@ -4,6 +4,7 @@ import { canonicalUrl, cleanMarkdown, cleanTitle, extractArticle, isAvatar } fro
 import { describeNonArticle } from "./nonarticles";
 import { getLink, type LinkRow } from "./store";
 import { linkKind, normalizeUrl } from "./urls";
+import { linkFileSha } from "./files";
 
 // Saving a link and fetching its page: once on save (after the reply when it can),
 // again on request or with the page a device fetched; non-articles are filled in after.
@@ -57,6 +58,8 @@ export function isBotCheck(text: string): boolean {
  */
 export async function fetchArticle(env: Env, id: string, now = new Date(), page?: { html: string; url?: string }): Promise<LinkRow> {
   const link = await getLink(env, id);
+  // A shared file has no page: the device opens the file itself.
+  if (linkFileSha(env, link.url)) return link;
   const stamp = now.toISOString();
   try {
     let html: string, pageUrl: string;

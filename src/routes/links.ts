@@ -20,6 +20,8 @@ import {
   type LinkListState,
 } from "../services/links";
 import { DAY, dateOnly, isDay } from "../utils/date";
+import { MAX_LINK_FILE, linkFileKey, moveLinkToBooks, saveLinkFile } from "../services/links/files";
+import { presentBook, privateBucket } from "../services/books";
 
 // /v1/links: read later. Every link lands in the Inbox; archiving it (when
 // you've finished) moves it to the Archive. Progress and a note per article
@@ -348,6 +350,88 @@ app.post("/:id/page", async (c) => {
 
 app.post("/:id/refetch", async (c) => {
   return c.json(presentLink(await fetchArticle(c.env, c.req.param("id")), true));
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/links/files",
+  tags: [TAG],
+  summary: "Save a PDF file to the Inbox (one shared from Messages, Files or Mail)",
+  description: "The raw PDF is the body (up to 95 MB; bigger ones go to Books). Query: filename, and what the device read from the file: "
+    + "title, excerpt, words. The link's url is the file's private address, GET /v1/links/files/{sha256}.pdf. The same file again answers "
+    + "the link it already is (200).",
+  security: authSecurity,
+  request: {
+    query: z.object({ filename: z.string().optional(), title: z.string().optional(), excerpt: z.string().optional(), words: z.string().optional() }),
+    body: { content: { "application/pdf": { schema: z.string().openapi({ format: "binary" }) } } },
+  },
+  responses: structuredCreatedResponses(fullLink),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/links/files/{name}",
+  tags: [TAG],
+  summary: "A PDF file saved to the Inbox",
+  security: authSecurity,
+  request: { params: z.object({ name: z.string().openapi({ description: "<sha256>.pdf" }) }) },
+  responses: { 200: { description: "The PDF", content: { "application/pdf": { schema: z.string().openapi({ format: "binary" }) } } } },
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/links/{id}/book",
+  tags: [TAG],
+  summary: "Move a PDF to Books",
+  description: "A shared file becomes a book of the same stored file. A PDF saved by its web address is uploaded to Books by the app "
+    + "first and its book_id sent. Highlights and the reading position move with it, and the link is deleted (restorable). "
+    + "409 while the link is on anuragd.me.",
+  security: authSecurity,
+  request: {
+    params: idParams,
+    body: openApiJsonRequestBody(z.object({
+      book_id: z.string().optional(), title: z.string().optional(), author: z.string().optional(), page_count: z.number().int().optional(),
+    })),
+  },
+  responses: structuredOkResponses(z.object({ book: z.record(z.string(), z.unknown()) })),
+});
+
+/** POST /v1/links/files?filename=&title=&excerpt=&words= with the PDF as the body. */
+app.post("/files", async (c) => {
+  const declared = Number(c.req.header("Content-Length"));
+  if (Number.isFinite(declared) && declared > MAX_LINK_FILE) return failWithStatus(c, 413, "This PDF is over 95 MB. Add it to Books instead");
+  const bytes = await c.req.arrayBuffer();
+  const words = Number(c.req.query("words"));
+  const { link, created } = await saveLinkFile(c.env, bytes, {
+    filename: c.req.query("filename"), title: c.req.query("title"), excerpt: c.req.query("excerpt"),
+    words: Number.isFinite(words) ? words : null,
+  });
+  return c.json(presentLink(link, true), created ? 201 : 200);
+});
+
+/** GET /v1/links/files/<sha256>.pdf: the file, private and immutable (its name is its fingerprint). */
+app.get("/files/:name", async (c) => {
+  const sha = c.req.param("name").match(/^([0-9a-f]{64})\.pdf$/)?.[1];
+  if (!sha) return failWithStatus(c, 404, "File not found");
+  const etag = `"${sha}"`;
+  const headers: Record<string, string> = {
+    ETag: etag, "Content-Type": "application/pdf", "Cache-Control": "private, max-age=31536000, immutable",
+  };
+  if (c.req.header("If-None-Match")?.split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) return new Response(null, { status: 304, headers });
+  const object = await privateBucket(c.env).get(linkFileKey(sha));
+  if (!object) return failWithStatus(c, 404, "File not found");
+  return new Response(object.body, { headers: { ...headers, "Content-Length": String(object.size) } });
+});
+
+/** POST /v1/links/:id/book { book_id?, title?, author?, page_count? }: the PDF becomes a book. */
+app.post("/:id/book", async (c) => {
+  const sent = await objectBody(c).catch(() => ({} as Record<string, unknown>));
+  const text = (v: unknown) => typeof v === "string" ? v : undefined;
+  const pages = typeof sent.page_count === "number" && Number.isInteger(sent.page_count) && sent.page_count > 0 ? sent.page_count : undefined;
+  const book = await moveLinkToBooks(c.env, c.req.param("id"), {
+    book_id: text(sent.book_id), title: text(sent.title), author: text(sent.author), page_count: pages,
+  });
+  return c.json({ book: presentBook(c.env, book) });
 });
 
 export default app;
