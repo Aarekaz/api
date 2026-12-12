@@ -107,7 +107,7 @@ function asString(value: unknown, max: number, field: string): string | undefine
   return value;
 }
 
-export async function createDocument(env: Env, input: DocumentInput, now = new Date()): Promise<DocumentRow> {
+export async function createDocument(env: Env, input: DocumentInput, now = new Date(), captureID?: string): Promise<DocumentRow> {
   const kind = (input.kind ?? "note") as DocumentKind;
   if (!KINDS.includes(kind)) throw new DocumentError("Unknown kind", 400);
   const title = asString(input.title, 300, "title")?.trim() || (kind === "journal" ? now.toISOString().slice(0, 10) : "Untitled");
@@ -122,10 +122,19 @@ export async function createDocument(env: Env, input: DocumentInput, now = new D
   const id = ulid(now.getTime());
   const slug = await uniqueSlug(env, slugify(title));
   const stamp = now.toISOString();
-  await env.DB.prepare(
+  // The existing unique source column records the receipt in the same insert as the note.
+  // Only the capture endpoint supplies this key. Regular document creation remains independent.
+  const source = captureID ? "capture:" + captureID.toLowerCase() : null;
+  const result = await env.DB.prepare(
     `INSERT INTO documents (id, kind, folder, title, slug, body, frontmatter_json, visibility, status, post_id, source, created_at, updated_at, version)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 1)`,
-  ).bind(id, kind, folder, title, slug, body, frontmatter, visibility, status, stamp, stamp).run();
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1)
+     ON CONFLICT(source) DO NOTHING`,
+  ).bind(id, kind, folder, title, slug, body, frontmatter, visibility, status, source, stamp, stamp).run();
+  if (source && !result.meta.changes) {
+    const existing = await env.DB.prepare("SELECT * FROM documents WHERE source = ? AND deleted_at IS NULL").bind(source).first<DocumentRow>();
+    if (!existing) throw new DocumentError("Document not found", 404);
+    return existing;
+  }
   return getDocument(env, id);
 }
 
@@ -280,7 +289,7 @@ export const INBOX_FOLDER = "Inbox";
  * note is called "Photo" ("3 photos") and the link stays in its body.
  */
 export async function captureToInbox(env: Env, text: string, now = new Date(),
-  options: { photos?: string[]; textIsLink?: boolean } = {}): Promise<DocumentRow> {
+  options: { photos?: string[]; textIsLink?: boolean; captureID?: string } = {}): Promise<DocumentRow> {
   const trimmed = text.trim();
   const photos = options.photos ?? [];
   if (!trimmed && photos.length === 0) throw new DocumentError("text is required", 400);
@@ -297,5 +306,5 @@ export async function captureToInbox(env: Env, text: string, now = new Date(),
   }
   const content = [remainder, ...photos.map((url) => `![](${url})`)].filter(Boolean).join("\n\n");
   const body = `# ${title}\n\n${content}${content ? "\n" : ""}`;
-  return createDocument(env, { kind: "note", title, body, folder: INBOX_FOLDER }, now);
+  return createDocument(env, { kind: "note", title, body, folder: INBOX_FOLDER }, now, options.captureID);
 }

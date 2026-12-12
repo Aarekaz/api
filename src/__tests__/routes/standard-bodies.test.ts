@@ -90,9 +90,9 @@ describe("request bodies on the app's write routes", () => {
 
   it("visits and journeys drop items that aren't objects (they were a 500)", async () => {
     const visits = await send("POST", "/v1/visits", JSON.stringify({ visits: [null, 3, "x", []] }));
-    expect(await answer(visits)).toEqual([200, { received: 4, valid: 0, added: 0 }]);
+    expect(await answer(visits)).toEqual([200, { received: 4, valid: 0, added: 0, rejected_indices: [0, 1, 2, 3] }]);
     const journeys = await send("POST", "/v1/visits/journeys", JSON.stringify({ journeys: [null] }));
-    expect(await answer(journeys)).toEqual([200, { received: 1, valid: 0, added: 0 }]);
+    expect(await answer(journeys)).toEqual([200, { received: 1, valid: 0, added: 0, rejected_indices: [0] }]);
     const names = await send("POST", "/v1/visits/names", JSON.stringify({ names: [null, 7, { key: "1.000,2.000", name: "Home" }] }));
     expect(await answer(names)).toEqual([200, { received: 3, saved: 1 }]);
   });

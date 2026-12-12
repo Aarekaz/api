@@ -163,6 +163,27 @@ describe("documents routes", () => {
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM posts").first()).toEqual({ n: 1 });
   });
 
+  it("returns one note after a lost receipt, but keeps intentional repeated captures", async () => {
+    const env = { DB: d1() } as Env;
+    const root = app();
+    const key = "314867a7-2562-4784-a265-d8b6597faa2a";
+    const send = async (capture_id?: string) => {
+      const result = await root.request("/v1/capture", json({ text: "Train of thought", capture_id }), env);
+      expect(result.status).toBe(201);
+      return (await result.json() as { document: { id: string } }).document.id;
+    };
+    const [original, retry] = await Promise.all([send(key), send(key.toUpperCase())]);
+    expect(retry).toBe(original);
+    expect(await send(key)).toBe(original);
+    expect(await send("ec222a3c-3d02-4d4f-a115-486498661153")).not.toBe(original);
+    expect(await send()).not.toBe(await send());
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM documents").first()).toEqual({ n: 4 });
+    expect((await root.request("/v1/capture", json({ text: "Invalid", capture_id: "bad" }), env)).status).toBe(400);
+    await env.DB.prepare("UPDATE documents SET deleted_at = '2026-12-10' WHERE id = ?").bind(original).run();
+    expect((await root.request("/v1/capture", json({ text: "Train of thought", capture_id: key }), env)).status).toBe(404);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM documents").first()).toEqual({ n: 4 });
+  });
+
   it("captures each thought as its own note in Inbox", async () => {
     const env = { DB: d1() } as Env;
     const root = app();
@@ -398,7 +419,7 @@ describe("visits", () => {
       ],
     };
     const first = await (await root.request("/v1/visits", json(batch), env)).json() as { received: number; valid: number; added: number };
-    expect(first).toEqual({ received: 4, valid: 3, added: 3 });
+    expect(first).toEqual({ received: 4, valid: 3, added: 3, rejected_indices: [2] });
     const again = await (await root.request("/v1/visits", json(batch), env)).json() as { added: number };
     expect(again.added).toBe(0);
 

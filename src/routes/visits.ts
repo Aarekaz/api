@@ -14,7 +14,7 @@ import { appErrors, cursorFrom, fail, failWith, limitFrom, list, notModified, ob
 import { dataVersion } from "../services/data-versions";
 import { derived, type DerivedSpec } from "../services/derived-cache";
 import {
-  addJourneys, addSaved, addVisits, ANSWERS, chapters, cleanAnswer, cleanJourney, cleanSaved, cleanVisit, correctJourneyMode, correctVisit,
+  addJourneys, addSaved, addVisits, ANSWERS, chapters, cleanAnswer, cleanJourney, cleanSaved, cleanVisit, coordinates, correctJourneyMode, correctVisit,
   deleteSaved, flights, footprints, isDate, listAnswers, listJourneys, listPlaces, listSaved, listTrips, listVisits, offsetOf,
   onThisDay, PLACE_KEY, saveNames, setAnswer, str, TRAVEL_MODES, updateSaved, visitDay, visitDays, visitMonths, visitSources,
   visitsAt, visitYears, type CleanJourney, type CleanVisit, type JourneyInput, type VisitInput,
@@ -26,7 +26,7 @@ export { cleanJourney, cleanSaved, cleanVisit, findTrips, TRAVEL_MODES, type Awa
 // /v1/visits: places you've been. The phone posts visits as they happen;
 // imports (photos, Google Timeline) post them in batches. Safe to repeat.
 // The SQL is in services/places.ts. App-only: errors are { error: { code, message } },
-// and every GET carries an ETag from the "places" data version (304 when unchanged).
+// and reads of Places data carry an ETag from the "places" data version (304 when unchanged).
 // Anything a handler doesn't catch itself is a JSON 500 in the one shape.
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Visits request");
 
@@ -131,6 +131,7 @@ const journeySchema = z.object({
 const batchResultSchema = z.object({
   received: z.number().int(),
   valid: z.number().int(),
+  rejected_indices: z.array(z.number().int()).optional().openapi({ description: "Zero-based input rows refused, omitted if all valid. Repeats are valid." }),
   added: z.number().int().openapi({ description: "New rows; repeats are ignored" }),
 });
 
@@ -144,6 +145,7 @@ openApiRegistry.registerPath({
     query: z.object({
       start: z.string().optional().openapi({ description: "ISO time (default the beginning)" }),
       end: z.string().optional().openapi({ description: "ISO time (default now)" }),
+      overlap: z.literal("1").optional().openapi({ description: "Also include known stays spanning the start of the window" }),
       limit: z.coerce.number().int().min(1).max(5000).optional().openapi({ description: "Default 500" }),
       cursor: z.string().optional().openapi({ description: "next_cursor from the page before" }),
     }),
@@ -587,7 +589,7 @@ openApiRegistry.registerPath({
 // default; only a visit stored with a future arrival could appear without a
 // write, which the phone and the imports don't send.)
 
-const SHAPE = 3; // bump when a reply's shape changes without a data change
+const SHAPE = 4; // bump when a reply's shape changes without a data change
 const STRONG = /\/(footprints|places)$/;
 app.use("*", async (c, next) => {
   if (c.req.method !== "GET" && c.req.method !== "HEAD") return next();
@@ -642,8 +644,16 @@ export async function cachedTrips(env: Env, offset: number): Promise<Array<Recor
 const isoOr = (v: string | undefined, fallback: string) => (isDate(v) ? new Date(v!).toISOString() : fallback);
 const YEAR = /^\d{4}$/;
 /** Each item cleaned; one that isn't an object (null, 3, "x") is dropped like any invalid one. */
-const cleanAll = <I, O>(items: I[], clean: (item: I) => O | null) =>
-  items.map((item) => (isObject(item) ? clean(item) : null)).filter((v): v is O => v !== null);
+function cleanAll<I, O>(items: I[], clean: (item: I) => O | null) {
+  const rows: O[] = [];
+  const rejected: number[] = [];
+  items.forEach((item, index) => {
+    const row = isObject(item) ? clean(item) : null;
+    if (row === null) rejected.push(index);
+    else rows.push(row);
+  });
+  return { rows, received: items.length, valid: rows.length, rejected_indices: rejected.length ? rejected : undefined };
+}
 const isObject = (value: unknown): boolean => typeof value === "object" && value !== null && !Array.isArray(value);
 
 app.get("/", async (c) => {
@@ -651,6 +661,7 @@ app.get("/", async (c) => {
     const limit = limitFrom(c, 500, 5000);
     const after = cursorFrom(c, 2) as [string, number] | null;
     const rows = await listVisits(c.env, {
+      overlap: c.req.query("overlap") === "1",
       start: isoOr(c.req.query("start"), "1970-01-01T00:00:00.000Z"), end: isoOr(c.req.query("end"), new Date().toISOString()), limit, after,
     });
     const { items, next_cursor } = page(rows, limit, (v) => [v.arrived_at, v.id]);
@@ -666,8 +677,8 @@ app.post("/", async (c) => {
     const b = (await objectBody(c)) as { visits?: unknown };
     const items = Array.isArray(b?.visits) ? (b.visits as VisitInput[]) : null;
     if (!items || items.length === 0 || items.length > 500) return fail(c, 400, "Send visits: 1 to 500 items");
-    const clean = cleanAll<VisitInput, CleanVisit>(items, cleanVisit);
-    return ok(c, { received: items.length, valid: clean.length, added: await addVisits(c.env, clean) });
+    const { rows, ...receipt } = cleanAll<VisitInput, CleanVisit>(items, cleanVisit);
+    return ok(c, { ...receipt, added: await addVisits(c.env, rows) });
   } catch (error) {
     return failWith(c, error, "Visits request");
   }
@@ -701,9 +712,9 @@ app.patch("/:id", async (c) => {
     if (!b) return fail(c, 400, "Send hidden, note or move_to");
     let moveTo: { latitude: number; longitude: number } | undefined;
     if (b.move_to) {
-      const lat = Number(b.move_to.latitude), lng = Number(b.move_to.longitude);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return fail(c, 400, "move_to needs latitude and longitude");
-      moveTo = { latitude: lat, longitude: lng };
+      const point = coordinates(b.move_to);
+      if (!point) return fail(c, 400, "move_to needs latitude and longitude");
+      moveTo = point;
     }
     const hidden = typeof b.hidden === "boolean" ? b.hidden : undefined;
     const note = b.note !== undefined ? str(b.note, 500) : undefined;
@@ -870,8 +881,8 @@ app.post("/journeys", async (c) => {
     const b = (await objectBody(c)) as { journeys?: unknown };
     const items = Array.isArray(b?.journeys) ? (b.journeys as JourneyInput[]) : null;
     if (!items || items.length === 0 || items.length > 500) return fail(c, 400, "Send journeys: 1 to 500 items");
-    const clean = cleanAll<JourneyInput, CleanJourney>(items, cleanJourney);
-    return ok(c, { received: items.length, valid: clean.length, added: await addJourneys(c.env, clean) });
+    const { rows, ...receipt } = cleanAll<JourneyInput, CleanJourney>(items, cleanJourney);
+    return ok(c, { ...receipt, added: await addJourneys(c.env, rows) });
   } catch (error) {
     return failWith(c, error, "Journeys request");
   }
