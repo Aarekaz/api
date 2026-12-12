@@ -1,6 +1,7 @@
 import type { Env } from "../types/env";
 import { DocumentError } from "./documents";
 import { ulid } from "./documents-core";
+import { publicBook } from "./public-book-passages";
 
 // Highlights: passages you mark while reading, with an optional note. They
 // belong to a document (a saved link or a page) or to a book (document_id
@@ -196,24 +197,32 @@ export async function updateHighlight(env: Env, id: string, input: Record<string
   const current = await getHighlight(env, id);
   const note = "note" in input ? text(input.note, "note", 5_000) : current.note;
   const color = "color" in input ? text(input.color, "color", 20) : current.color;
+  const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";
+  const locator = "locator" in input ? locatorText(input.locator) : current.locator ?? null;
   if ("published" in input) {
     // Only the owner, from the app, after a two-step confirm. Bookmarks and note-only marks never go on the site.
     if (typeof input.published !== "boolean") throw new DocumentError("published must be true or false", 400);
-    const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";
     if (input.published && (kind !== "highlight" || !(current.text ?? "").trim())) {
       throw new DocumentError("Only a highlighted passage can go on the site", 400);
     }
-    await env.DB.prepare("UPDATE highlights SET published = ? WHERE id = ?").bind(input.published ? 1 : 0, id).run();
+    if (input.published && current.document_id.startsWith(BOOK_DOCUMENT_PREFIX)) {
+      const shelfBook = await env.DB.prepare(`SELECT s.id ${publicBook} WHERE b.id = ? AND b.deleted_at IS NULL`)
+        .bind(current.document_id.slice(BOOK_DOCUMENT_PREFIX.length)).first();
+      if (!shelfBook) throw new DocumentError("Link the book to a published shelf book first", 400);
+    }
   }
-  if ("locator" in input || "kind" in input) {
-    const locator = "locator" in input ? locatorText(input.locator) : current.locator ?? null;
-    const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";
-    await env.DB.prepare("UPDATE highlights SET note = ?, color = ?, locator = ?, kind = ?, updated_at = ? WHERE id = ?")
-      .bind(note, color, locator, kind, now.toISOString(), id).run();
-  } else {
-    await env.DB.prepare("UPDATE highlights SET note = ?, color = ?, updated_at = ? WHERE id = ?")
-      .bind(note, color, now.toISOString(), id).run();
+  // Write only the supplied fields together. A failed edit must never publish a mark.
+  const updates: Record<string, string | number | null> = { updated_at: now.toISOString() };
+  if ("note" in input) updates.note = note;
+  if ("color" in input) updates.color = color;
+  if ("locator" in input) updates.locator = locator;
+  if ("kind" in input) updates.kind = kind;
+  if ("published" in input || ("kind" in input && kind !== "highlight" && "published" in current)) {
+    updates.published = input.published ? 1 : 0;
   }
+  const fields = Object.keys(updates).map(key => `${key} = ?`).join(", ");
+  await env.DB.prepare(`UPDATE highlights SET ${fields} WHERE id = ? AND deleted_at IS NULL`)
+    .bind(...Object.values(updates), id).run();
   return getHighlight(env, id);
 }
 

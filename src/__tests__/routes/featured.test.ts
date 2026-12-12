@@ -56,6 +56,53 @@ beforeEach(() => {
 afterEach(() => d1.db.close());
 
 describe("GET /v1/featured", () => {
+  it("shows only explicitly published book passages on both surfaces, tied to the public shelf ID", async () => {
+    d1.db.exec(`
+      INSERT INTO books (id, title, format, file_key, file_size, sha256, shelf_item_id, added_at, updated_at)
+        VALUES ('private-id', 'Private title', 'epub', 'books/secret', 10, 'hash', 2, '${T}', '${T}');
+      INSERT INTO highlights (id, document_id, text, note, prefix, locator, created_at, updated_at) VALUES
+        ('b1','book:private-id','  First  ','note','before','{}','${T}','${T}'),
+        ('b2','book:private-id','Second',NULL,NULL,NULL,'${T}','${T}'),
+        ('b3','book:private-id','Private passage',NULL,NULL,NULL,'${T}','${T}');
+    `);
+    const publish = (id: string, published: boolean) => call("/v1/highlights/" + id, "PATCH", { published });
+    const read = (params = "") => call("/v1/site/book-highlights" + params, "GET", undefined, "site-token");
+    const featured = async () => (await json<List>(await call("/v1/featured?kind=passage"))).items;
+    expect((await publish("b1", true)).status).toBe(400);
+    d1.db.exec("UPDATE books SET shelf_item_id = 1");
+    expect((await publish("b1", true)).status).toBe(200);
+    expect((await publish("b2", true)).status).toBe(200);
+    expect(await json(await read())).toEqual({ items: [
+      { id: "b2", shelf_item_id: 1, text: "Second", created_at: T },
+      { id: "b1", shelf_item_id: 1, text: "First", created_at: T },
+    ], next_cursor: null });
+    const first = await json<{ next_cursor: string }>(await read("?limit=1"));
+    expect((await json(await read("?cursor=" + first.next_cursor))).items).toEqual([
+      { id: "b1", shelf_item_id: 1, text: "First", created_at: T },
+    ]);
+    expect((await read("?cursor=bad")).status).toBe(400);
+    expect((await featured()).map(i => i.subtitle)).toEqual(["Old Public Book", "Old Public Book"]);
+    expect((await json(await call("/v1/site/highlights"))).items).toEqual([]);
+    expect((await call("/v1/highlights/b3", "PATCH", { published: true }, "site-token")).status).toBe(403);
+    await publish("b1", false);
+    expect((await featured()).map(i => i.id)).toEqual(["b2"]);
+    for (const [hide, restore] of [
+      ["UPDATE shelf_items SET published = 0 WHERE id = 1", "UPDATE shelf_items SET published = 1 WHERE id = 1"],
+      ["UPDATE books SET deleted_at = 'now'", "UPDATE books SET deleted_at = NULL"],
+      ["UPDATE books SET shelf_item_id = NULL", "UPDATE books SET shelf_item_id = 1"],
+      ["UPDATE highlights SET kind = 'note' WHERE id = 'b2'", "UPDATE highlights SET kind = 'highlight' WHERE id = 'b2'"],
+      ["UPDATE highlights SET deleted_at = 'now' WHERE id = 'b2'", "UPDATE highlights SET deleted_at = NULL WHERE id = 'b2'"],
+    ]) {
+      d1.db.exec(hide);
+      expect((await json(await read())).items).toEqual([]);
+      expect(await featured()).toEqual([]);
+      d1.db.exec(restore);
+    }
+    await call("/v1/highlights/b2", "PATCH", { kind: "bookmark" });
+    await call("/v1/highlights/b2", "PATCH", { kind: "highlight" });
+    expect((await json(await read())).items).toEqual([]);
+  });
+
   it("lists only public things, newest featured first, and counts them", async () => {
     // Inserted already public: the book and the post (no featured row: public before it was kept).
     let list = await json<List>(await call("/v1/featured"));
