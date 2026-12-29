@@ -71,6 +71,7 @@ export const linkSchema = z.object({
   icon_url: z.string().nullable(),
   starred_at: z.string().nullable(),
   tags: z.array(z.string()),
+  found_via_url: z.string().optional(),
   fetch_error: z.string().nullable(),
   visibility: documentVisibilitySchema,
   created_at: z.string(),

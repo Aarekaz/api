@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { Env } from "../types/env";
-import { body, cursorFrom, appErrors, limitFrom, list, objectBody, page } from "../lib/http";
+import { body, cursorFrom, appErrors, fail as failWithStatus, limitFrom, list, objectBody, page } from "../lib/http";
+import { isScopedClientToken } from "../middleware/auth";
 import {
   authSecurity,
   cursorQuery,
@@ -155,6 +156,9 @@ app.post("/", async (c) => {
 
 app.patch("/:id", async (c) => {
   const raw = await objectBody(c);
+  if (isScopedClientToken(c) && "published" in raw) {
+    return failWithStatus(c, 403, "Extension tokens cannot publish highlights to the public site");
+  }
   // Only the fields that were sent change ("note": null clears the note).
   const input = UpdateHighlight.parse(raw);
   const sent = Object.fromEntries(Object.entries(input).filter(([key]) => key in raw));

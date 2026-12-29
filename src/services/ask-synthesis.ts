@@ -23,6 +23,13 @@ export type AskCitation = {
   document_id?: string;
 };
 
+export type AskPageContext = {
+  url?: string;
+  title?: string;
+  excerpt?: string;
+  selection?: string;
+};
+
 export type AskAnswer = {
   text: string;
   model: string;
@@ -114,10 +121,24 @@ export async function synthesizeAskAnswer(
   env: Pick<Env, "OS_TOKEN_PASS_KEY" | "OS_ASK_MODEL">,
   question: string,
   sources: AskEvidencePayload,
+  pageContext?: AskPageContext,
 ): Promise<AskAnswer | null> {
   if (!env.OS_TOKEN_PASS_KEY) return null;
   const { lines, refs } = buildEvidence(sources);
-  if (lines.length === 0) return null;
+  const hasPageContext = Boolean(pageContext?.title?.trim() || pageContext?.excerpt?.trim() || pageContext?.selection?.trim());
+  if (lines.length === 0 && !hasPageContext) return null;
+
+  const pageBlockParts: string[] = [];
+  if (pageContext?.title?.trim()) pageBlockParts.push(`Title: ${pageContext.title.trim().slice(0, 300)}`);
+  if (pageContext?.url?.trim()) pageBlockParts.push(`URL: ${pageContext.url.trim().slice(0, 1000)}`);
+  if (pageContext?.selection?.trim()) pageBlockParts.push(`Selected passage: ${pageContext.selection.trim().slice(0, 1500)}`);
+  if (pageContext?.excerpt?.trim()) pageBlockParts.push(`Page excerpt: ${pageContext.excerpt.trim().slice(0, 3000)}`);
+  const pageSection = pageBlockParts.length > 0
+    ? `Current page the owner is reading right now (external context — NOT numbered personal OS evidence; distinguish it clearly from numbered personal evidence [1..N]):\n${pageBlockParts.join("\n")}\n\n`
+    : "";
+  const evidenceSection = lines.length > 0
+    ? `Personal evidence:\n${lines.join("\n")}`
+    : "Personal evidence:\n(No matching personal OS notes, highlights, links, or books were retrieved for this question.)";
 
   const model = askModel(env);
   try {
@@ -136,11 +157,11 @@ export async function synthesizeAskAnswer(
           {
             role: "system",
             content:
-              "You are answering a private question for the owner of a personal OS. Use ONLY the numbered personal evidence below. Cite sources inline as [1], [2], etc. Clearly distinguish between what someone else wrote that the owner highlighted versus what the owner personally wrote, noted, or experienced. Connect recurring ideas across books, articles, notes, photos, and days when supported by the evidence. Never invent facts not in the evidence. If the evidence only partially answers the question, state what is supported and what is missing. Write clearly and concisely in 2 to 6 sentences (or short bullets when listing distinct dates/sources).",
+              "You are answering a private question for the owner of a personal OS. Use ONLY the numbered personal evidence (and, when provided, the clearly labeled current page the owner is reading). Cite personal OS sources inline as [1], [2], etc. Clearly distinguish between the external current page, what someone else wrote that the owner highlighted, and what the owner personally wrote, noted, or experienced. Connect recurring ideas across books, articles, notes, photos, and days when supported by the evidence. Never invent facts not in the evidence. If the evidence only partially answers the question, state what is supported and what is missing. Write clearly and concisely in 2 to 6 sentences (or short bullets when listing distinct dates/sources).",
           },
           {
             role: "user",
-            content: `Question: ${question}\n\nPersonal evidence:\n${lines.join("\n")}`,
+            content: `Question: ${question}\n\n${pageSection}${evidenceSection}`,
           },
         ],
         temperature: 0.25,

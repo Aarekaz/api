@@ -1,6 +1,6 @@
 import type { Env } from "../../types/env";
 import { DocumentError, type DocumentRow } from "../documents";
-import { linkKind } from "./urls";
+import { linkKind, normalizeUrl } from "./urls";
 
 // A private Reader copy is addressable for progress and highlights. It only
 // joins the user's collection when saved (receipt removed) or finished.
@@ -20,7 +20,7 @@ export interface LinkRow extends DocumentRow {
   share_notes?: number | null; share_new_highlights?: number | null;
 }
 
-function meta(row: { frontmatter_json: string | null }): { image?: string; icon?: string; starred_at?: string; tags?: string[] } {
+function meta(row: { frontmatter_json: string | null }): { image?: string; icon?: string; starred_at?: string; tags?: string[]; found_via_url?: string } {
   try { return row.frontmatter_json ? JSON.parse(row.frontmatter_json) : {}; } catch { return {}; }
 }
 
@@ -30,6 +30,7 @@ export function presentLink(row: LinkRow, includeBody = false) {
     reading_minutes: row.reading_minutes, read_at: row.read_at, fetched_at: row.fetched_at,
     image_url: meta(row).image ?? null, icon_url: meta(row).icon ?? null,
     starred_at: meta(row).starred_at ?? null, tags: meta(row).tags ?? [],
+    ...(meta(row).found_via_url ? { found_via_url: meta(row).found_via_url } : {}),
     fetch_error: row.fetch_error, visibility: row.visibility, created_at: row.created_at,
     updated_at: row.updated_at, version: row.version,
     // Added with link_reading (0036). Archived is read_at, under its plan name.
@@ -80,6 +81,17 @@ export async function getLink(env: Env, id: string): Promise<LinkRow> {
   const row = await withPublic(SELECT, (select) => env.DB.prepare(`${select} WHERE d.id = ? AND d.deleted_at IS NULL`).bind(id).first<LinkRow>());
   if (!row) throw new DocumentError("Link not found", 404);
   return row;
+}
+
+/** Read-only URL lookup (never inserts or promotes). Matches exact normalized URL or trailing-slash variant. */
+export async function findLinkByUrl(env: Env, rawUrl: string): Promise<LinkRow | null> {
+  const normalized = normalizeUrl(rawUrl);
+  const alt = normalized.endsWith("/") ? normalized.slice(0, -1) : `${normalized}/`;
+  return withPublic(LIST_SELECT, (select) =>
+    env.DB.prepare(`${select} WHERE d.deleted_at IS NULL AND l.url IN (?, ?) ORDER BY d.updated_at DESC LIMIT 1`)
+      .bind(normalized, alt)
+      .first<LinkRow>(),
+  );
 }
 
 export type LinkListState = "unread" | "read" | "starred" | "all" | "inbox" | "archived" | "featured";

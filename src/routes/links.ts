@@ -16,9 +16,11 @@ import {
 } from "../schemas/openapi";
 import { linkReadingSchema, linkSchema } from "../schemas/documents";
 import {
-  fetchArticle, getLink, linkTags, listLinks, markRead, presentLink, readingOf, readingStats, saveLink, saveProgress, setLinkNote, setLinkPublic, updateLink,
+  fetchArticle, findLinkByUrl, getLink, linkTags, listLinks, markRead, presentLink, readingOf, readingStats, saveLink, saveProgress, setLinkNote, setLinkPublic, updateLink,
   type LinkListState,
 } from "../services/links";
+import { listHighlights, presentHighlight } from "../services/highlights";
+import { isScopedClientToken } from "../middleware/auth";
 import { DAY, dateOnly, isDay } from "../utils/date";
 import { MAX_LINK_FILE, linkFileKey, moveLinkToBooks, saveLinkFile } from "../services/links/files";
 import { presentBook, privateBucket } from "../services/books";
@@ -90,7 +92,10 @@ const ReadingStats = z.object({
   })).optional().openapi({ description: "With ?day=: minutes per article read that day, in the order last read (the current one last)" }),
 });
 
-const SaveLink = z.object({ url: z.string().min(1).max(4000).openapi({ description: "The page to save. Saving one already saved returns it (and undeletes it)" }) });
+const SaveLink = z.object({
+  url: z.string().min(1).max(4000).openapi({ description: "The page to save. Saving one already saved returns it (and undeletes it)" }),
+  found_via_url: z.string().max(2000).optional().openapi({ description: "Optional referrer URL where this link was discovered" }),
+});
 
 /** One error shape, { error: { code, message } } (lib/http.ts). */
 
@@ -154,6 +159,24 @@ openApiRegistry.registerPath({
       count: z.number().int(),
       inbox: z.number().int().openapi({ description: "How many of those are in the Inbox" }),
     })),
+  })),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/links/lookup",
+  tags: [TAG],
+  summary: "Read-only lookup of a saved link and its highlights by URL",
+  security: authSecurity,
+  request: {
+    query: z.object({
+      url: z.string().min(1).max(4000).openapi({ description: "Page URL to look up without saving it" }),
+    }),
+  },
+  responses: structuredOkResponses(z.object({
+    saved: z.boolean(),
+    link: linkSchema.omit({ body: true }).nullable(),
+    highlights: z.array(z.object({}).passthrough()),
   })),
 });
 
@@ -277,12 +300,27 @@ app.get("/tags", async (c) => {
   return c.json({ items: await linkTags(c.env) });
 });
 
+/** GET /v1/links/lookup?url=...: read-only check whether a page is saved, plus its highlights. */
+app.get("/lookup", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const rawUrl = c.req.query("url")?.trim();
+  if (!rawUrl || rawUrl.length > 4000) return failWithStatus(c, 400, "url is required");
+  const link = await findLinkByUrl(c.env, rawUrl);
+  if (!link) return c.json({ saved: false, link: null, highlights: [] });
+  const rows = await listHighlights(c.env, link.id, 500);
+  return c.json({
+    saved: true,
+    link: presentLink(link, false),
+    highlights: rows.slice(0, 500).map(presentHighlight),
+  });
+});
+
 app.post("/", async (c) => {
   const json = await parseJson(c.req.raw);
   if (json === null) return failWithStatus(c, 400, "url is required");
-  const { url } = SaveLink.parse(json);
+  const { url, found_via_url } = SaveLink.parse(json);
   // The page is read after the reply (fetched_at null until then), so saving is instant.
-  const link = await saveLink(c.env, url, new Date(), later(c));
+  const link = await saveLink(c.env, url, new Date(), later(c), { foundViaUrl: found_via_url });
   return c.json(presentLink(link, link.fetched_at !== null), 201);
 });
 
@@ -304,6 +342,13 @@ app.get("/:id", async (c) => {
 app.patch("/:id", async (c) => {
   const id = c.req.param("id");
   const input = await body(c, UpdateLink);
+  if (
+    isScopedClientToken(c) &&
+    (input.published !== undefined || input.public_caption !== undefined ||
+      input.share_notes !== undefined || input.share_new_highlights !== undefined)
+  ) {
+    return failWithStatus(c, 403, "Extension tokens cannot publish links to the public site");
+  }
   const current = await getLink(c.env, id);
   if (input.starred !== undefined || input.tags !== undefined || input.title !== undefined) {
     await updateLink(c.env, id, { starred: input.starred, tags: input.tags, title: input.title });

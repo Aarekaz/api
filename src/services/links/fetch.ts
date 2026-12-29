@@ -295,10 +295,36 @@ export async function fetchArticle(env: Env, id: string, now = new Date(), page?
  * A new link's page is fetched before this returns, unless `later` is given (the request's
  * waitUntil): then it's fetched after the reply and the link comes back with fetched_at null.
  */
-export async function saveLink(env: Env, rawUrl: string, now = new Date(), later?: (work: Promise<unknown>) => void): Promise<LinkRow> {
+export async function saveLink(
+  env: Env,
+  rawUrl: string,
+  now = new Date(),
+  later?: (work: Promise<unknown>) => void,
+  options?: { foundViaUrl?: string },
+): Promise<LinkRow> {
   const url = normalizeUrl(rawUrl);
+  let foundViaUrl: string | undefined;
+  if (options?.foundViaUrl) {
+    try {
+      const normalizedRef = normalizeUrl(options.foundViaUrl);
+      if (normalizedRef !== url) foundViaUrl = normalizedRef;
+    } catch {
+      // Ignore malformed referrer rather than failing a valid save.
+    }
+  }
   const lookup = () => env.DB.prepare("SELECT document_id, fetch_error FROM links WHERE url = ?")
     .bind(url).first<{ document_id: string; fetch_error: string | null }>();
+  const persistFoundVia = async (documentId: string) => {
+    if (!foundViaUrl) return;
+    const row = await env.DB.prepare("SELECT frontmatter_json FROM documents WHERE id = ? AND deleted_at IS NULL")
+      .bind(documentId).first<{ frontmatter_json: string | null }>();
+    if (!row) return;
+    let fm: Record<string, unknown> = {};
+    try { fm = row.frontmatter_json ? JSON.parse(row.frontmatter_json) : {}; } catch { fm = {}; }
+    if (typeof fm.found_via_url === "string" && fm.found_via_url) return;
+    await env.DB.prepare("UPDATE documents SET frontmatter_json = ? WHERE id = ? AND deleted_at IS NULL")
+      .bind(JSON.stringify({ ...fm, found_via_url: foundViaUrl }), documentId).run();
+  };
   const promote = async (existing: { document_id: string; fetch_error: string | null }) => {
     // Preserve progress, notes and exact highlight anchors when a private
     // Reader copy becomes a deliberate save. Only a trail receipt can do this.
@@ -311,6 +337,7 @@ export async function saveLink(env: Env, rawUrl: string, now = new Date(), later
         WHERE id=? AND (deleted_at IS NOT NULL OR source GLOB 'trail:*')`)
         .bind(now.toISOString(), existing.document_id),
     ]);
+    await persistFoundVia(existing.document_id);
     if (env.R2_PRIVATE && canArchive(url) && linkKind(url, existing.fetch_error) !== "pdf") {
       const queued = await enqueue(env, existing.document_id, now).run();
       // Saving an older, untracked URL explicitly opts it into checks. A
@@ -328,13 +355,14 @@ export async function saveLink(env: Env, rawUrl: string, now = new Date(), later
   const id = ulid(now.getTime());
   const slug = await uniqueSlug(env, slugify(host));
   const stamp = now.toISOString();
+  const initialMeta = foundViaUrl ? { url, found_via_url: foundViaUrl } : { url };
   // Atomic with the unique URL insert. If another device opened/saved the
   // URL since lookup(), roll back everything and promote the winning copy.
   try {
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO documents (id,kind,title,slug,folder,frontmatter_json,created_at,updated_at)
         VALUES (?, 'link', ?, CASE WHEN EXISTS (SELECT 1 FROM documents WHERE slug=?) THEN ? ELSE ? END, 'Links', ?, ?, ?)`)
-        .bind(id, host, slug, slug + "-" + id.toLowerCase(), slug, JSON.stringify({ url }), stamp, stamp),
+        .bind(id, host, slug, slug + "-" + id.toLowerCase(), slug, JSON.stringify(initialMeta), stamp, stamp),
       env.DB.prepare("INSERT INTO links (document_id, url, site) VALUES (?, ?, ?)").bind(id, url, host),
       ...(env.R2_PRIVATE && canArchive(url) ? [enqueue(env, id, now)] : []),
     ]);

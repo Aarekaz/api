@@ -8,6 +8,7 @@ import { intelligence, results } from "../services/intelligence";
 import { askSources } from "../services/ask-sources";
 import { synthesizeAskAnswer } from "../services/ask-synthesis";
 import { semanticStatus, syncSemanticIndex } from "../services/semantic-index";
+import { resonateWithPage } from "../services/resonate";
 import { writingPassages } from "../services/writing-signal";
 
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Private intelligence");
@@ -127,11 +128,19 @@ app.get("/writing/:id", async (c) => {
   return ok(c, await writingPassages(c.env.DB, id, version, Date.now(), c.env.AI));
 });
 // The question can be sensitive. Keep it out of URLs and intermediary caches.
+const pageContextSchema = z.object({
+  url: z.string().max(4000).optional(),
+  title: z.string().trim().max(300).optional(),
+  excerpt: z.string().trim().max(3000).optional(),
+  selection: z.string().trim().max(1500).optional(),
+}).strict();
+
 const ask = z.object({
   q: z.string().trim().min(1).max(512),
   journal: z.boolean().default(false),
   tz: z.string().min(1).max(80).optional(),
   synthesize: z.boolean().default(false),
+  page_context: pageContextSchema.optional(),
 }).strict();
 openApiRegistry.registerPath({
   method: "post",
@@ -233,11 +242,58 @@ openApiRegistry.registerPath({
 });
 app.post("/ask", async (c) => {
   c.header("Cache-Control", "private, no-store");
-  const { q, journal, tz, synthesize } = await body(c, ask);
-  const retrieved = await askSources(c.env, q, journal, tz);
+  const { q, journal, tz, synthesize, page_context } = await body(c, ask);
+  const retrievalQuery =
+    page_context && q.length < 120
+      ? [q, page_context.selection || page_context.title || ""].filter(Boolean).join(" ").slice(0, 512)
+      : q;
+  const retrieved = await askSources(c.env, retrievalQuery, journal, tz);
   if (!synthesize) return ok(c, retrieved);
-  const answer = await synthesizeAskAnswer(c.env, q, retrieved);
+  const answer = await synthesizeAskAnswer(c.env, q, retrieved, page_context);
   return ok(c, { ...retrieved, answer });
+});
+
+const resonateRequest = z.object({
+  url: z.string().max(4000).optional(),
+  title: z.string().trim().max(300).optional(),
+  text: z.string().trim().min(1).max(6000),
+  selection: z.string().trim().max(2000).optional(),
+  journal: z.boolean().default(false),
+  limit: z.number().int().min(1).max(5).default(3),
+}).strict();
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/resonate",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Memory in the Margin: surface 0-3 high-signal personal matches for what is being read",
+  request: { body: openApiJsonRequestBody(resonateRequest) },
+  responses: structuredOkResponses(
+    z.object({
+      items: z.array(
+        z.object({
+          kind: z.enum(["highlight", "bookmark", "note", "writing", "journal", "link", "book", "quote"]),
+          id: z.string(),
+          document_id: z.string(),
+          title: z.string(),
+          snippet: z.string(),
+          score: z.number().min(0).max(1),
+          relation: z.enum(["tension", "example", "mechanism", "reflection"]).nullable(),
+          item_key: z.string(),
+          annotation: z.boolean().optional(),
+        }),
+      ),
+      silent: z.boolean(),
+      model: z.string(),
+    }),
+  ),
+});
+
+app.post("/resonate", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const input = await body(c, resonateRequest);
+  return ok(c, await resonateWithPage(c.env, input));
 });
 
 const modelsResponse = z.object({

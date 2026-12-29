@@ -1,6 +1,12 @@
 import { Context, Next } from "hono";
 import type { Env } from "../types/env";
 import { isValidSession } from "../services/app-auth";
+import {
+  isCaptureTokenAllowed,
+  touchClientToken,
+  verifyClientToken,
+  type ClientTokenCaller,
+} from "../services/client-tokens";
 import { fail } from "../lib/http";
 import { isSitePath, isSiteRead } from "../lib/site-reads";
 
@@ -16,17 +22,28 @@ const AUTH_SKIP_PATHS = [
 // Requests made with the website's token, so a route can narrow what it shows
 // (drafts stay out). Keyed by the request itself: nothing to clean up.
 const siteRequests = new WeakSet<Request>();
+const clientTokenRequests = new WeakMap<Request, ClientTokenCaller>();
 
 /** True when the website's read-only token made this request. */
 export function isSiteCaller(c: Context): boolean {
   return siteRequests.has(c.req.raw);
 }
 
+/** Present when a scoped client/extension token made this request. */
+export function clientTokenCaller(c: Context): ClientTokenCaller | null {
+  return clientTokenRequests.get(c.req.raw) ?? null;
+}
+
+/** True when a narrowly scoped client/extension token made this request. */
+export function isScopedClientToken(c: Context): boolean {
+  return clientTokenRequests.has(c.req.raw);
+}
+
 /**
  * Who may call what (docs/adr/0014-401-and-403.md). No credentials, or ones
  * this API doesn't know, is 401 with a Bearer challenge: sign in again. A
  * token it knows that may not do this (the website's token anywhere but the
- * website's reads) is 403: signing in again won't help.
+ * website's reads, or a scoped capture token outside its allowlist) is 403.
  */
 export async function requireAuth(c: Context<{ Bindings: Env }>, next: Next) {
   // Skip auth for paths that handle their own token validation
@@ -64,6 +81,21 @@ export async function requireAuth(c: Context<{ Bindings: Env }>, next: Next) {
   }
   // A device session from Sign in with GitHub in the apps.
   if (await isValidSession(env, token)) return next();
+  // A revocable, narrowly scoped extension/capture token.
+  const clientToken = await verifyClientToken(env, token);
+  if (clientToken) {
+    if (clientToken.scope === "capture" && !isCaptureTokenAllowed(c.req.method, c.req.path)) {
+      return refuse(c, 403, "This token is scoped to private capture and reading only", 'Bearer error="insufficient_scope"');
+    }
+    clientTokenRequests.set(c.req.raw, clientToken);
+    const touch = touchClientToken(env, clientToken.id);
+    try {
+      c.executionCtx.waitUntil(touch);
+    } catch {
+      void touch;
+    }
+    return next();
+  }
   return refuse(c, 401, "Invalid token", 'Bearer error="invalid_token"');
 }
 
