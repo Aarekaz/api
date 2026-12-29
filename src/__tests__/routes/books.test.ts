@@ -154,7 +154,7 @@ describe("book uploads", () => {
       collections: [], status: "unread", progress: 0, locator: null, cover_url: null,
       file_url: `https://api.example.test/v1/books/${upload.upload_id}/file`,
     });
-    expect(priv.objects.get(upload.key)?.data).toEqual(file);
+    expect(Buffer.compare(priv.objects.get(upload.key)?.data ?? new Uint8Array(), file)).toBe(0);
     expect(pub.objects.size).toBe(0);
 
     // Completing again (a retry) answers the same book.
