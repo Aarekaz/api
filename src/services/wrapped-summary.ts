@@ -1,8 +1,9 @@
-import { IN_READING_LIST } from "./links/store";
 import type { Env } from "../types/env";
 import { shiftDay } from "../utils/date";
 import { firstArrivalsStatement, listPlaces, visitDays } from "./places";
 import { JOURNAL_WHEN, wordsBetween } from "./journal-words";
+import { SESSION_VOLUME_KG } from "./training";
+import { IN_READING_LIST } from "./links/store";
 
 /**
  * One period of Wrapped (from..to, local days, inclusive, in `tz`) worked out
@@ -102,7 +103,7 @@ export async function wrappedSummary(
     /* 5 */ DB.prepare("SELECT date, count FROM github_daily WHERE date BETWEEN ? AND ? AND count > 0").bind(from, to),
     /* 6 */ DB.prepare(
       `SELECT s.day, r.name AS routine, COUNT(*) AS sets, MIN(s.done_at) AS started_at, MAX(s.done_at) AS ended_at,
-         ROUND(SUM(COALESCE(s.weight, 0) * COALESCE(s.reps, 0))) AS volume FROM training_sets AS s
+         ${SESSION_VOLUME_KG} AS volume FROM training_sets AS s
        LEFT JOIN training_routines AS r ON r.id = s.routine_id WHERE s.day BETWEEN ? AND ? GROUP BY s.day, s.routine_id ORDER BY s.day`,
     ).bind(from, to),
     /* 7 */ DB.prepare(

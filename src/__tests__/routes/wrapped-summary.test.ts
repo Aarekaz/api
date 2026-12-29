@@ -5,6 +5,7 @@ import { testD1, type TestD1 } from "../helpers/d1";
 import { bodyEtag } from "../../middleware/body-etag";
 import wrappedRoute from "../../routes/wrapped";
 import wrappedSummaryRoute from "../../routes/wrapped-summary";
+import trainingRoute from "../../routes/training";
 import { offsetMinutes, sportName, startOfDay } from "../../services/wrapped-summary";
 
 let d1: TestD1 | undefined;
@@ -68,6 +69,20 @@ function seed(run: ReturnType<typeof setup>["run"]) {
 type Summary = Record<string, any>;
 
 describe("GET /v1/wrapped/summary", () => {
+  it("agrees with training history on mixed units and delayed sets replayed together", async () => {
+    vi.useFakeTimers({ now: new Date("2026-11-15T12:00:00Z"), toFake: ["Date"] });
+    const { get, env } = setup();
+    const post = (set_number: number, unit: string, done_at: string) => trainingRoute.request("/sets", {
+      method: "POST", body: JSON.stringify({ day: "2026-11-10", exercise: "Bench", set_number, weight: 100, unit, reps: 10, done_at }),
+    }, env);
+    expect((await post(1, "LB", "2026-11-10T12:00:00Z")).status).toBe(200);
+    expect((await post(2, "kg", "2026-11-10T12:03:00Z")).status).toBe(200);
+    const history = await (await trainingRoute.request("/history", {}, env)).json() as Summary;
+    expect(history.days[0]).toMatchObject({ sets: 2, volume: 1454, started_at: "2026-11-10T12:00:00.000Z", ended_at: "2026-11-10T12:03:00.000Z" });
+    const summary = await (await get("from=2026-11-10&to=2026-11-10")).json() as Summary;
+    expect(summary.training.sessions[0]).toMatchObject({ sets: 2, volume: history.days[0].volume, minutes: 3 });
+  });
+
   it("sums every source for one period, cut to local days", async () => {
     vi.useFakeTimers({ now: new Date("2027-01-15T12:00:00Z"), toFake: ["Date"] });
     const { run, get } = setup();

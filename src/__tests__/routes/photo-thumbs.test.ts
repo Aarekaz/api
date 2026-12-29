@@ -26,7 +26,7 @@ function bucket() {
   return { objects, r2 };
 }
 
-/** A stand-in for the Images binding: the "thumbnail" is the first byte of the input, as WebP. */
+/** A stand-in for the Images binding: the "thumbnail" is a minimal WebP container. */
 function images(opts: { fail?: boolean } = {}) {
   const calls: Array<{ width?: number }> = [];
   const binding = {
@@ -37,7 +37,8 @@ function images(opts: { fail?: boolean } = {}) {
         async output() {
           if (opts.fail) throw new Error("not an image");
           calls.push(transform);
-          const bytes = new Uint8Array(await new Response(stream).arrayBuffer()).slice(0, 1);
+          await new Response(stream).arrayBuffer();
+          const bytes = new Uint8Array([82,73,70,70,12,0,0,0,87,69,66,80,86,80,56,32,0,0,0,0]);
           return { response: () => new Response(bytes, { headers: { "Content-Type": "image/webp" } }), contentType: () => "image/webp" };
         },
       };
@@ -64,7 +65,7 @@ const setup = (withImages: ReturnType<typeof images> | null = images()) => {
   const row = (id: number) => d1!.db.prepare("SELECT url, thumb_url, published FROM photos WHERE id = ?").get(id) as { url: string; thumb_url: string | null; published: number };
   const lastId = () => (d1!.db.prepare("SELECT MAX(id) AS id FROM photos").get() as { id: number }).id;
   const upload = async () => {
-    const res = await call("POST", "/upload", new Uint8Array([7, 8, 9]), { "Content-Type": "image/jpeg", "Content-Length": "3" });
+    const res = await call("POST", "/upload", new Uint8Array([255,216,255,217]), { "Content-Type": "image/jpeg", "Content-Length": "4" });
     expect(res.status).toBe(201);
     return res.json() as Promise<{ key: string; url: string; thumb_key?: string; thumb_url?: string }>;
   };
@@ -124,8 +125,8 @@ describe("photo thumbnails", () => {
     const { vault, media, call, row, env } = setup();
     const names = ["0f8fad5b-d9cb-469f-a165-70867728950e.jpg", "1f8fad5b-d9cb-469f-a165-70867728950e.jpg"];
     await vault.r2.put(`photos/${names[0]}`, new Uint8Array([1]).buffer);
-    await vault.r2.put(`photos/${names[1]}`, new Uint8Array([2]).buffer);
-    await media.r2.put(`photos/${names[1]}`, new Uint8Array([2]).buffer);
+    await vault.r2.put(`photos/${names[1]}`, new Uint8Array([255,216,255,217]).buffer);
+    await media.r2.put(`photos/${names[1]}`, new Uint8Array([255,216,255,217]).buffer);
     d1!.db.prepare("INSERT INTO photos (url, published, created_at) VALUES (?, 0, '2026-01-01')").run(`https://api.example.com/v1/photos/file/${names[0]}`);
     d1!.db.prepare("INSERT INTO photos (url, published, created_at) VALUES (?, 1, '2026-01-01')").run(`https://media.example.com/photos/${names[1]}`);
 

@@ -94,7 +94,7 @@ function readUnit(rest: string): { unit: string | null; rest: string } {
 
 /** "1 ½ cups (190 g) flour, sifted" → 1.5, "cups", "(190 g) flour, sifted". The line itself is kept as written. */
 export function parseIngredient(line: string, group: string | null = null): Ingredient {
-  const text = clean(line).slice(0, 500);
+  const text = clean(line);
   // "1½" → "1 1/2", "½" → "1/2"
   const spelled = text.replace(/(\d)?([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞])/g, (_, whole: string | undefined, f: string) => `${whole ? whole + " " : ""}${FRACTIONS[f]}`)
     .replace(/(\d)\s*⁄\s*(\d)/g, "$1/$2");
@@ -268,12 +268,12 @@ function image(value: unknown, base: string): string | null {
 function instructions(value: unknown, group: string | null = null, out: Step[] = [], depth = 0): Step[] {
   if (depth > 6 || value === null || value === undefined) return out;
   if (typeof value === "string") {
-    const pieces = /<(li|p)\b/i.test(value)
-      ? [...value.matchAll(/<(li|p)\b[^>]*>([\s\S]*?)<\/\1>/gi)].map((m) => m[2])
+    const pieces = /<(li|p|br)\b/i.test(value)
+      ? value.split(/<\/?(?:li|p|br)\b[^>]*>/gi)
       : value.split(/\r?\n+|(?<=\.)\s{2,}/);
     for (const piece of pieces) {
       const line = clean(piece).replace(/^(step\s*)?\d+[.)]\s+/i, "");
-      if (line) out.push({ text: line.slice(0, 4000), group });
+      if (line) out.push({ text: line, group });
     }
     return out;
   }
@@ -346,7 +346,7 @@ function fromSchema(node: Node, url: string, meta: Map<string, string>): RecipeD
     prep_minutes: prep, cook_minutes: cook,
     total_minutes: parseDuration(node.totalTime) ?? (prep || cook ? (prep ?? 0) + (cook ?? 0) : null),
     ingredients: cleanIngredients(node.recipeIngredient ?? node.ingredients),
-    steps: instructions(node.recipeInstructions).slice(0, 120),
+    steps: instructions(node.recipeInstructions),
     tags: keywords(node.recipeCategory, node.recipeCuisine),
   };
 }

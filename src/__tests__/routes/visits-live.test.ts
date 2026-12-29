@@ -87,6 +87,19 @@ describe("live visits", () => {
 });
 
 describe("local days", () => {
+  it.each([
+    ["2026-03-08T05:00:00.000Z", "2026-03-09T04:00:00.000Z"],
+    ["2026-11-01T04:00:00.000Z", "2026-11-02T05:00:00.000Z"],
+  ])("counts places from New York midnight %s up to the next midnight", async (from, to) => {
+    const { post, get } = setup();
+    const earlier = (instant: string) => new Date(Date.parse(instant) - 1).toISOString();
+    await post([earlier(from), from, earlier(to), to].map((arrived_at, i) => ({
+      ...stop(null), arrived_at, source_key: String(i),
+    })));
+    const response = await get(`/v1/visits/places?from=${from}&to=${to}`);
+    expect(await response.json()).toMatchObject({ places: [{ visits: 2, first: from, last: earlier(to) }] });
+  });
+
   // 2022-06-10 03:07 UTC is 8:52 am in Kathmandu, but still the 9th in New York.
   const kathmandu = { latitude: 27.6697, longitude: 85.31, arrived_at: "2022-06-10T03:07:55Z", departed_at: "2022-06-10T04:19:55Z",
     source: "google-timeline", source_key: "gt:2022-06-10T03:07:55Z:x", utc_offset: 345 };

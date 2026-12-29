@@ -79,6 +79,23 @@ describe("journal helpers", () => {
 });
 
 describe("/v1/journal", () => {
+  it("acknowledges a lost response and concurrent native retries without creating or replacing entries", async () => {
+    const { send } = setup();
+    const input = { source: "native", external_id: crypto.randomUUID(), happened_at: "2026-12-15T12:00:00Z", body: "Phone" };
+    const replies = await Promise.all([send("/v1/journal", "POST", input), send("/v1/journal", "POST", input)]);
+    expect(replies.map(r => r.status).sort()).toEqual([200, 201]);
+    const [created, replay] = await Promise.all(replies.map(r => r.json() as Promise<Entry>));
+    expect(replay).toEqual(created);
+    const path = `/v1/journal/${created.id}`;
+    const mac = await (await send(path, "PATCH", { version: 1, body: "Phone\nMac" })).json() as Entry;
+    const retry = await send("/v1/journal", "POST", input);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual(mac);
+    expect((await send(path, "PATCH", { version: 1, body: "Stale draft" })).status).toBe(409);
+    expect(await (await send("/v1/journal")).json()).toMatchObject({ items: [mac] });
+    expect((await send("/v1/journal", "POST", { ...input, external_id: crypto.randomUUID() })).status).toBe(201);
+  });
+
   it("keeps State of Mind alongside the old mood word, both ways", async () => {
     const { send } = setup();
     // New client: a State of Mind; the mood word follows.

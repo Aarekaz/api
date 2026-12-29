@@ -36,17 +36,21 @@ afterEach(() => { d1?.db.close(); d1 = undefined; });
 const setup = (options: { migrated?: boolean; failingBucket?: boolean; env?: Partial<Env> } = {}) => {
   d1 = testD1({ migrations: options.migrated === false ? [] : ["0056_upload_tokens"] });
   const store = bucket(options.failingBucket);
-  const env = { API_TOKEN: "secret", DB: d1.DB, R2_BUCKET: store.r2, R2_PUBLIC_BASE_URL: "https://media.example.com", ...options.env } as Env;
+  const env = { API_TOKEN: "secret", DB: d1.DB, R2_BUCKET: store.r2, R2_PRIVATE: store.r2, R2_PUBLIC_BASE_URL: "https://media.example.com", ...options.env } as Env;
   return { store, env, db: d1.db };
 };
 
-const bytes = (n: number) => ({ body: new Uint8Array(n), length: String(n) });
+// Synthetic PNG with one private text chunk before IEND.
+const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10,
+  0, 0, 0, 3, 116, 69, 88, 116, 71, 80, 83, 0, 0, 0, 0,
+  0, 0, 0, 0, 73, 69, 78, 68, 0, 0, 0, 0]);
 
 describe.each(ROUTES)("$name presigned upload", ({ kind, route, prefix, type, max, direct }) => {
   const presign = async (env: Env, contentType: string = type) =>
     (await route.request("/presign", { method: "POST", headers: { "X-Content-Type": contentType } }, env)).json() as Promise<{ key: string; uploadToken: string; uploadUrl: string; expiresIn: number }>;
   const put = (env: Env, token: string, n = 3, headers: Record<string, string> = {}) => {
-    const { body, length } = bytes(n);
+    const body = kind === "blog" ? png : new Uint8Array(n);
+    const length = String(body.length);
     return route.request("/upload-presigned", { method: "PUT", headers: { "X-Upload-Token": token, "Content-Type": type, "Content-Length": length, ...headers }, body }, env);
   };
 
@@ -58,8 +62,8 @@ describe.each(ROUTES)("$name presigned upload", ({ kind, route, prefix, type, ma
     expect(signed.uploadUrl).toBe(`https://api.anuragd.me/v1/${kind === "photo" ? "photos" : "blog-images"}/upload-presigned`);
     const res = await put(env, signed.uploadToken);
     expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ ok: true, key: signed.key, url: `https://media.example.com/${signed.key}`, content_type: type });
-    expect(store.objects.get(signed.key)).toEqual({ size: 3, contentType: type });
+    expect(await res.json()).toEqual({ ok: true, key: signed.key, url: kind === "photo" ? `https://api.anuragd.me/v1/photos/file/${signed.key.slice(prefix.length)}` : `https://media.example.com/${signed.key}`, content_type: type });
+    expect(store.objects.get(signed.key)).toEqual({ size: kind === "blog" ? 20 : 3, contentType: type });
   });
 
   it("refuses a missing, malformed, forged or expired token", async () => {
@@ -82,7 +86,7 @@ describe.each(ROUTES)("$name presigned upload", ({ kind, route, prefix, type, ma
     expect((await put(env, uploadToken, 3)).status).toBe(201);
     const again = await put(env, uploadToken, 5);
     expect([again.status, await again.json()]).toEqual([403, { error: "Upload token already used" }]);
-    expect(store.objects.get(key)?.size).toBe(3);
+    expect(store.objects.get(key)?.size).toBe(kind === "blog" ? 20 : 3);
     expect(db.prepare("SELECT key FROM upload_tokens").all()).toEqual([{ key }]);
   });
 
@@ -169,6 +173,17 @@ describe("photo types", () => {
       const { key, content_type } = await res.json() as { key: string; content_type: string };
       expect([content_type, key.split(".").pop(), store.objects.get(key)?.contentType], sent).toEqual([stored, ext, stored]);
     }
+  });
+
+  it("drops metadata on direct public blog uploads and rejects mismatched bytes", async () => {
+    const { env, store } = setup();
+    for (const type of ["image/png", "image/jpeg"]) {
+      const res = await blogImagesRoute.request("/upload", {
+        method: "POST", headers: { "Content-Type": type, "Content-Length": String(png.length) }, body: png,
+      }, env);
+      expect(res.status).toBe(type === "image/png" ? 201 : 415);
+    }
+    expect([...store.objects.values()]).toEqual([{ size: 20, contentType: "image/png" }]);
   });
 
   it("blog images stay PNG, JPEG or WebP", async () => {

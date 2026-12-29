@@ -40,3 +40,16 @@ describe("drafts and the website's token", () => {
     expect((await get("/v1/posts/2", "owner-token")).status).toBe(200);
   });
 });
+
+it("keeps direct post edits, re-publication and deletion from bypassing Writing", async () => {
+  d1.db.exec(`INSERT INTO documents (id, kind, title, slug, post_id, status, created_at, updated_at)
+    VALUES ('linked', 'writing', 'Draft', 'draft', 2, 'draft', '2026-11-26', '2026-11-26')`);
+  for (const method of ["PUT", "PATCH", "DELETE"]) {
+    const response = await app.request("/v1/posts/2", {
+      method, headers: { Authorization: "Bearer owner-token", "Content-Type": "application/json" },
+      body: method === "DELETE" ? undefined : JSON.stringify({ title: "Other", slug: "draft", published_at: "2026-11-26T00:00:00Z" }),
+    }, env);
+    expect(response.status).toBe(409);
+  }
+  expect(d1.db.prepare("SELECT title, published_at FROM posts WHERE id = 2").get()).toEqual({ title: "Draft", published_at: null });
+});

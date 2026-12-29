@@ -14,7 +14,7 @@ import { authSecurity, genericObjectSchema, openApiRegistry, structuredOkRespons
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Wrapped summary request");
 
 /** Bump when the summary's shape or rules change, so kept past periods are built again. */
-const BUILD = 1;
+const BUILD = 2;
 const MAX_DAYS = 3660;
 
 openApiRegistry.registerPath({

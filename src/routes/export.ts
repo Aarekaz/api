@@ -30,10 +30,60 @@ openApiRegistry.registerPath({
   method: "get",
   path: "/v1/export",
   tags: [SYSTEM_TAG],
-  summary: "Export all data",
+  summary: "Download owner records and collection counts, excluding file bytes and operational data",
   security: authSecurity,
   responses: okResponses(genericObjectSchema),
 });
+
+// Only owner records. Never enumerate database tables here: session credentials,
+// upload tokens, provider secrets, job state and third-party telemetry are private
+// operational data. The original export projections below stay compatible.
+const RECORD_TABLES = [
+  "documents", "document_versions", "links", "link_reading", "reading_days",
+  "highlights", "books", "book_sessions", "shelf_log", "featured", "sections",
+  "recipes", "recipe_log", "finance_plan", "daily_logs", "music_plays",
+  "visits", "saved_places", "place_names", "place_answers", "journeys", "location_history",
+  "media_links", "media_titles", "media_episodes", "media_watches", "media_picks",
+  "training_routines", "training_sets", "training_picks", "custom_exercises",
+  "custom_workout_templates", "custom_workout_sessions", "custom_workout_sets", "custom_workout_schedules",
+  "apple_health_daily", "apple_health_workouts", "apple_health_sleep_sessions", "apple_health_heart_rate",
+] as const;
+
+async function* exportChunks(db: D1Database, original: Record<string, unknown>) {
+  const counts: Record<string, number> = {};
+  function count(prefix: string, entries: Record<string, unknown>) {
+    for (const [name, value] of Object.entries(entries)) {
+      if (Array.isArray(value)) counts[prefix + name] = value.length;
+      else if (["whoop", "github", "wakatime"].includes(name)) count(name + ".", value as Record<string, unknown>);
+      else counts[prefix + name] = value && Object.keys(value).length ? 1 : 0;
+    }
+  }
+  count("", original);
+  yield JSON.stringify(original).slice(0, -1) + ',"records":{';
+  for (const [index, table] of RECORD_TABLES.entries()) {
+    yield (index ? "," : "") + JSON.stringify(table) + ":[";
+    let total = 0;
+    const batch = table.startsWith("document") ? 16 : 500;
+    let after: number | null = null;
+    while (true) {
+      const { results }: { results: JsonRecord[] } = await db.prepare(
+        `SELECT rowid AS export_cursor, * FROM "${table}" ${after === null ? "" : "WHERE rowid > ?"} ORDER BY rowid LIMIT ?`,
+      ).bind(...(after === null ? [batch] : [after, batch])).all<JsonRecord>();
+      for (const { export_cursor, ...row } of results) {
+        after = Number(export_cursor);
+        yield (total++ ? "," : "") + JSON.stringify(row);
+      }
+      if (results.length < batch) break;
+    }
+    counts["records." + table] = total;
+    yield "]";
+  }
+  const manifest = {
+    version: 1, completed_at: new Date().toISOString(), counts,
+    excluded: ["file contents", "account credentials and sessions", "operational data", "visitor analytics"],
+  };
+  yield '},"manifest":' + JSON.stringify(manifest) + "}";
+}
 
 // Route handler
 app.get("/", async (c) => {
@@ -156,7 +206,7 @@ app.get("/", async (c) => {
     `).all(),
   ]);
 
-  return c.json({
+  const original = {
     profile: profile.results[0]
       ? normalizeProfile(profile.results[0] as JsonRecord)
       : {},
@@ -210,7 +260,22 @@ app.get("/", async (c) => {
       sleeps: whoopSleeps.results ?? [],
       workouts: whoopWorkouts.results ?? [],
     },
-  });
+  };
+
+  const chunks = exportChunks(c.env.DB, original);
+  const encoder = new TextEncoder();
+  return new Response(new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const part = await chunks.next();
+      if (part.done) controller.close();
+      else controller.enqueue(encoder.encode(part.value));
+    },
+    async cancel() { await chunks.return(undefined); },
+  }), { headers: {
+    "Cache-Control": "private, no-store",
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Disposition": 'attachment; filename="os-records.json"',
+  } });
 });
 
 export default app;

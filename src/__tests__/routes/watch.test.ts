@@ -77,6 +77,24 @@ describe("watch: adding titles", () => {
 });
 
 describe("watch: films", () => {
+  it("removes only the matching diary line, recalculates dates and preserves manual ratings", async () => {
+    const { call, send, db } = setup();
+    const { id } = await read(await send("POST", "/v1/watch/titles", { media_type: "movie", tmdb_id: 550 }));
+    const log = (watched_at: string) => send("POST", `/v1/watch/films/${id}/watched`, { watched_at });
+    const undo = (watch: number) => call(`/v1/watch/titles/${id}/watches?ids=${watch}`, { method: "DELETE" });
+    await log("2024-01-02");
+    const { item } = await read(await log("2025-03-04"));
+    db.prepare("UPDATE shelf_items SET rating = 4.5 WHERE id = ?").run(id);
+    expect((await undo(item.watches[1].id)).status).toBe(200);
+    expect(row(db, "SELECT last_watched_at FROM shelf_items WHERE id = ?", id).last_watched_at).toMatch(/^2024-01-02/);
+    expect(rows(db, "SELECT * FROM shelf_log WHERE item_id = ?", id)).toHaveLength(1);
+    expect((await undo(item.watches[0].id)).status).toBe(200);
+    expect(row(db, "SELECT * FROM shelf_items WHERE id = ?", id)).toMatchObject({
+      rating: 4.5, completed_at: null, last_watched_at: null, status: "want_to_watch",
+    });
+    expect(rows(db, "SELECT * FROM shelf_log WHERE item_id = ?", id)).toHaveLength(0);
+  });
+
   it("logs viewings; the second is a rewatch and the first is kept", async () => {
     const { send, db } = setup();
     const { id } = await read(await send("POST", "/v1/watch/titles", { media_type: "movie", tmdb_id: 550 }));

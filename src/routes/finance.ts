@@ -1,7 +1,6 @@
 import { Hono } from "hono";
 import type { Env } from "../types/env";
 import type { JsonRecord } from "../types/common";
-import { nowIso } from "../utils/date";
 import { mapJsonField } from "../utils/json";
 import { readBody } from "../lib/site-http";
 import { normalizeFinancePlan } from "../utils/normalizers";
@@ -124,26 +123,32 @@ app.put("/", async (c) => {
     return validation.response;
   }
 
-  const now = nowIso();
-  await c.env.DB.prepare(
+  const expected = validation.data.expected_updated_at;
+  // Older clients omit the precondition. A null revision may only create.
+  const check = expected === undefined ? 0 : 1;
+  const now = new Date(Math.max(Date.now(), expected ? Date.parse(expected) + 1 : 0)).toISOString();
+  const result = await c.env.DB.prepare(
     `INSERT INTO finance_plan (id, offer_json, budget_json, equity_json, notes, created_at, updated_at)
-     VALUES (1, ?, ?, ?, ?, ?, ?)
+     SELECT 1, ?, ?, ?, ?, ?, ?
+     WHERE ? IS NULL OR EXISTS (SELECT 1 FROM finance_plan WHERE id = 1 AND updated_at = ?)
      ON CONFLICT(id) DO UPDATE SET
        offer_json = excluded.offer_json,
        budget_json = excluded.budget_json,
        equity_json = excluded.equity_json,
        notes = excluded.notes,
-       updated_at = excluded.updated_at`
+       updated_at = excluded.updated_at
+     WHERE ? = 0 OR finance_plan.updated_at = ?`
   )
     .bind(
       mapJsonField(validation.data.offer ?? defaultFinancePlan.offer),
       mapJsonField(validation.data.budget ?? defaultFinancePlan.budget),
       mapJsonField(validation.data.equity ?? []),
       validation.data.notes ?? "",
-      now,
-      now
+      now, now, expected ?? null, expected ?? null, check, expected ?? null
     )
     .run();
+
+  if (!result.meta.changes) return c.json({ error: "This document changed since you loaded it" }, 409);
 
   return c.json({ ok: true, updated_at: now });
 });

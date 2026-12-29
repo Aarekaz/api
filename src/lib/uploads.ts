@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import type { Env } from "../types/env";
 import { fileExtensionForContentType } from "../utils/content-type";
 import { privatePhotoUrl } from "../services/photo-privacy";
+import { stripped, UnsafeImage } from "../services/public-image";
 import { makeThumb } from "../services/photo-thumbs";
 import {
   UPLOAD_KINDS,
@@ -34,8 +35,8 @@ const publicUrl = (env: Env, key: string) => {
  * the private bucket, read through the signed-in route, until one is published.
  */
 const target = (env: Env, kind: UploadKind): { bucket: R2Bucket; url: (key: string) => string } =>
-  kind === "photo" && env.R2_PRIVATE
-    ? { bucket: env.R2_PRIVATE, url: (key) => privatePhotoUrl(env, key.slice(UPLOAD_KINDS.photo.prefix.length)) }
+  kind === "photo"
+    ? { bucket: env.R2_PRIVATE!, url: (key) => privatePhotoUrl(env, key.slice(UPLOAD_KINDS.photo.prefix.length)) }
     : { bucket: env.R2_BUCKET, url: (key) => publicUrl(env, key) };
 
 /**
@@ -52,6 +53,14 @@ const stored = async (c: Ctx, kind: UploadKind, key: string, contentType: string
 
 const newKey = (kind: UploadKind, contentType: string) =>
   `${UPLOAD_KINDS[kind].prefix}${crypto.randomUUID()}.${fileExtensionForContentType(contentType)}`;
+
+// Blog files are public immediately, even while the post is a draft.
+async function storeUpload(c: Ctx, kind: UploadKind, key: string, contentType: string) {
+  const { bucket } = target(c.env, kind);
+  const image = kind === "blog" ? stripped(await c.req.raw.arrayBuffer()) : null;
+  if (image && image.contentType !== contentType) throw new UnsafeImage();
+  await bucket.put(key, image?.data ?? c.req.raw.body!, { httpMetadata: { contentType } });
+}
 
 /** POST …/presign (X-Content-Type): a token for one PUT of one file of that type. */
 export const presign = (kind: UploadKind) => async (c: Ctx) => {
@@ -73,12 +82,14 @@ export const presignedPut = (kind: UploadKind) => async (c: Ctx) => {
   const problem = sizeProblem(c.req.header("content-length"), UPLOAD_KINDS[kind].presignedMax);
   if (problem) return c.json({ error: problem.message }, problem.status);
   if (!c.req.raw.body) return c.json({ error: "Missing body" }, 400);
+  if (kind === "photo" && !c.env.R2_PRIVATE) return c.json({ error: "Private photo storage isn't set up" }, 503);
   if (!(await spendUploadToken(c.env, claim))) return c.json({ error: "Upload token already used" }, 403);
   try {
-    await target(c.env, kind).bucket.put(claim.key, c.req.raw.body, { httpMetadata: { contentType: claim.contentType } });
+    await storeUpload(c, kind, claim.key, claim.contentType);
   } catch (error) {
     // Nothing was stored, so the same token may try again.
     await refundUploadToken(c.env, claim);
+    if (error instanceof UnsafeImage) return c.json({ error: error.message }, 415);
     throw error;
   }
   return stored(c, kind, claim.key, claim.contentType);
@@ -92,7 +103,13 @@ export const directUpload = (kind: UploadKind) => async (c: Ctx) => {
   const problem = sizeProblem(c.req.header("content-length"), spec.directMax);
   if (problem) return c.json({ error: problem.message }, problem.status);
   if (!c.req.raw.body) return c.json({ error: "Missing body" }, 400);
+  if (kind === "photo" && !c.env.R2_PRIVATE) return c.json({ error: "Private photo storage isn't set up" }, 503);
   const key = newKey(kind, contentType);
-  await target(c.env, kind).bucket.put(key, c.req.raw.body, { httpMetadata: { contentType } });
+  try {
+    await storeUpload(c, kind, key, contentType);
+  } catch (error) {
+    if (error instanceof UnsafeImage) return c.json({ error: error.message }, 415);
+    throw error;
+  }
   return stored(c, kind, key, contentType);
 };

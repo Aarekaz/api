@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { Env } from "../types/env";
 import type { JsonRecord } from "../types/common";
 import { nowIso } from "../utils/date";
@@ -34,6 +34,15 @@ import {
 
 const app = new Hono<{ Bindings: Env }>();
 
+// A linked post can only be changed with its Writing revision. Legacy
+// standalone posts still use these routes.
+const standalone = "NOT EXISTS (SELECT 1 FROM documents WHERE post_id = posts.id)";
+
+async function writeConflict(c: Context<{ Bindings: Env }>, id: number) {
+  const linked = await c.env.DB.prepare("SELECT 1 FROM documents WHERE post_id = ? LIMIT 1").bind(id).first();
+  return linked ? c.json({ error: "Edit this post in Writing." }, 409) : notFound(c, "Post");
+}
+
 const postPatchSchema = postSchema.partial().refine((data) => Object.keys(data).length > 0, {
   message: "At least one field must be provided",
 });
@@ -64,7 +73,7 @@ a draft. Don't upload anything private there. There is no delete route for them.
 
 **Avoid.** PUT replaces every field: a PUT without \`published_at\` takes a live post off the site. Use PATCH with only the \
 fields you change. Don't edit a published post unless the owner asks: the change is live at once. DELETE removes the post \
-for good (a Writing document that was published keeps pointing at it).`,
+for good. Posts linked to Writing can only be changed through their document.`,
 });
 // The request body with its field notes (postSchema is also the base of PostResponse, so the notes live here).
 const postBodyDoc = describedFields(postSchema, {
@@ -223,7 +232,7 @@ app.put("/:id", async (c) => {
   const result = await c.env.DB.prepare(
     `UPDATE posts
      SET slug = ?, title = ?, summary = ?, content = ?, tags_json = ?, published_at = ?, pinned = ?, updated_at = ?
-     WHERE id = ?`
+     WHERE id = ? AND ${standalone}`
   )
     .bind(
       validation.data.slug,
@@ -238,9 +247,7 @@ app.put("/:id", async (c) => {
     )
     .run();
 
-  if (result.meta.changes === 0) {
-    return notFound(c, "Post");
-  }
+  if (result.meta.changes === 0) return writeConflict(c, id);
 
   return c.json({ ok: true, updated_at: updatedAt });
 });
@@ -268,14 +275,12 @@ app.patch("/:id", async (c) => {
   updates.push("updated_at = ?");
   params.push(updatedAt);
 
-  const sql = `UPDATE posts SET ${updates.join(", ")} WHERE id = ?`;
+  const sql = `UPDATE posts SET ${updates.join(", ")} WHERE id = ? AND ${standalone}`;
   params.push(id);
 
   const result = await c.env.DB.prepare(sql).bind(...params).run();
 
-  if (result.meta.changes === 0) {
-    return notFound(c, "Post");
-  }
+  if (result.meta.changes === 0) return writeConflict(c, id);
 
   return c.json({ ok: true, updated_at: updatedAt });
 });
@@ -284,13 +289,11 @@ app.delete("/:id", async (c) => {
   const id = idParam(c);
   if (!id) return badId(c);
 
-  const result = await c.env.DB.prepare("DELETE FROM posts WHERE id = ?")
+  const result = await c.env.DB.prepare(`DELETE FROM posts WHERE id = ? AND ${standalone}`)
     .bind(id)
     .run();
 
-  if (result.meta.changes === 0) {
-    return notFound(c, "Post");
-  }
+  if (result.meta.changes === 0) return writeConflict(c, id);
 
   return c.json({ ok: true, id, deleted_at: nowIso() });
 });

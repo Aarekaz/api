@@ -545,12 +545,35 @@ export async function markEpisodes(env: Env, itemId: number, input: MarkInput) {
 
 /** Takes back viewings by id (an episode marked by mistake). */
 export async function unmark(env: Env, itemId: number, ids: number[]) {
-  await itemRow(env, itemId);
+  const row = await itemRow(env, itemId);
   if (!ids.length) throw new HttpError(400, "Send the viewings' ids");
   const holes = ids.map(() => "?").join(", ");
-  const result = await env.DB.prepare(`DELETE FROM media_watches WHERE item_id = ? AND id IN (${holes})`).bind(itemId, ...ids).run();
-  const row = await itemRow(env, itemId);
-  if (row.type !== "movie") await settleShow(env, itemId, null);
+  const remove = env.DB.prepare(`DELETE FROM media_watches WHERE item_id = ? AND id IN (${holes})`).bind(itemId, ...ids);
+  if (row.type === "movie") {
+    // logFilm stamps its two rows together. Only undo untouched diary entries
+    // created with those viewings. Leave independent ratings and notes alone.
+    const diary = env.DB.prepare(
+      `DELETE FROM shelf_log WHERE item_id = ? AND kind = 'finished' AND status = 'watched'
+         AND (updated_at IS NULL OR updated_at = created_at) AND EXISTS (
+           SELECT 1 FROM media_watches w WHERE w.item_id = shelf_log.item_id AND w.id IN (${holes})
+             AND w.created_at = shelf_log.created_at AND w.watched_at = shelf_log.logged_at
+             AND w.note IS shelf_log.note AND w.rating IS shelf_log.rating AND (w.run > 0) = shelf_log.rewatch)`,
+    ).bind(itemId, ...ids);
+    const settle = env.DB.prepare(
+      `WITH removed AS (SELECT id, watched_at FROM media_watches WHERE item_id = ? AND id IN (${holes})),
+            remaining AS (SELECT watched_at FROM media_watches WHERE item_id = ? AND id NOT IN (SELECT id FROM removed))
+       UPDATE shelf_items SET
+         completed_at = CASE WHEN completed_at IN (SELECT watched_at FROM removed) THEN (SELECT MIN(watched_at) FROM remaining) ELSE completed_at END,
+         last_watched_at = CASE WHEN last_watched_at IN (SELECT watched_at FROM removed) THEN (SELECT MAX(watched_at) FROM remaining) ELSE last_watched_at END,
+         status = CASE WHEN status = 'watched' AND last_watched_at IN (SELECT watched_at FROM removed)
+           AND NOT EXISTS (SELECT 1 FROM remaining) THEN 'want_to_watch' ELSE status END,
+         updated_at = ? WHERE id = ? AND EXISTS (SELECT 1 FROM removed)`,
+    ).bind(itemId, ...ids, itemId, now(), itemId);
+    const [, , result] = await env.DB.batch([diary, settle, remove]);
+    return { removed: result.meta.changes, item: await titleDetail(env, itemId) };
+  }
+  const result = await remove.run();
+  await settleShow(env, itemId, null);
   return { removed: result.meta?.changes ?? 0, item: await titleDetail(env, itemId) };
 }
 

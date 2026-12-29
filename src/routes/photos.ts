@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { z } from "zod";
 import type { Env } from "../types/env";
 import type { JsonRecord } from "../types/common";
 import { nowIso } from "../utils/date";
@@ -38,12 +39,11 @@ import {
   buildWhereClause,
   parseSort,
   patchAssignments,
-  keptPublished,
-  publishedFlag,
 } from "../utils/query";
 import { directUpload, presign, presignedPut } from "../lib/uploads";
 import { UPLOAD_KINDS } from "../services/upload-token";
-import { applyPhotoVisibility, isPhotoFileName, photoFileName } from "../services/photo-privacy";
+import { UnsafeImage } from "../services/public-image";
+import { applyPhotoVisibility, isPhotoFileName, photoFileName, photoFiles, removeUnusedPhotos } from "../services/photo-privacy";
 import { photoResponse } from "../lib/private-photos";
 import { ensureThumb } from "../services/photo-thumbs";
 
@@ -51,7 +51,8 @@ const app = new Hono<{ Bindings: Env }>();
 
 /* ── Schemas ────────────────────────────────────────────────────────── */
 
-const photoPatchSchema = photoSchema.partial().refine((data) => Object.keys(data).length > 0, {
+const photoUpdateSchema = photoSchema.extend({ updated_at: z.string().nullable().optional() });
+const photoPatchSchema = photoUpdateSchema.partial().refine((data) => Object.keys(data).some((key) => key !== "updated_at"), {
   message: "At least one field must be provided",
 });
 
@@ -107,6 +108,10 @@ const photoBody = {
   description: "JPEG, PNG, HEIC/HEIF, WebP, GIF or AVIF image",
   content: Object.fromEntries(UPLOAD_KINDS.photo.types.map((type) => [type, { schema: imageUploadSchema }])),
 };
+const photoUpdateDoc = photoBodyDoc.extend({
+  updated_at: photoUpdateSchema.shape.updated_at.describe("The timestamp reviewed by the owner. A stale edit is rejected with 409."),
+});
+
 openApiRegistry.registerPath({
   method: "get",
   path: "/v1/photos",
@@ -142,7 +147,7 @@ openApiRegistry.registerPath({
   tags: [TAG],
   summary: "Update photo",
   security: authSecurity,
-  request: { body: openApiJsonRequestBody(photoBodyDoc) },
+  request: { body: openApiJsonRequestBody(photoUpdateDoc) },
   responses: okResponses(okUpdatedSchema),
 });
 
@@ -152,7 +157,7 @@ openApiRegistry.registerPath({
   tags: [TAG],
   summary: "Patch photo",
   security: authSecurity,
-  request: { body: openApiJsonRequestBody(photoBodyDoc.partial()) },
+  request: { body: openApiJsonRequestBody(photoUpdateDoc.partial()) },
   responses: okResponses(okUpdatedSchema),
 });
 
@@ -249,6 +254,23 @@ openApiRegistry.registerPath({
   responses: okResponses(genericObjectSchema),
 });
 
+// A private location can be a coordinate pair from an older import. Keep
+// the owner's text, but the public feed only names places.
+function presentPhoto(row: JsonRecord, includePrivate?: string) {
+  const item = normalizePhoto(row);
+  if (!/^(1|true|yes)$/i.test(includePrivate ?? "") && typeof item.location === "string"
+    && /(?:[+-]?\d{1,3}(?:\.\d+)?\s*(?:°|[NS])?\s*[,;]\s*[+-]?\d{1,3}(?:\.\d+)?(?!\d)|\d{1,3}\.\d+\s+[+-]?\d{1,3}\.\d+|\d+\s*°)/i.test(item.location)) {
+    item.location = null;
+  }
+  return item;
+}
+
+app.onError((error, c) => {
+  if (error instanceof UnsafeImage) return c.json({ error: error.message }, 415);
+  console.error(error);
+  return c.text("Internal Server Error", 500);
+});
+
 // Route handlers
 app.get("/", async (c) => {
   const query = c.req.query();
@@ -278,7 +300,7 @@ app.get("/", async (c) => {
     .bind(...filters.params, limit, offset)
     .all();
   const results = (rows.results ?? []).map((row) =>
-    normalizePhoto(row as JsonRecord)
+    presentPhoto(row as JsonRecord, query.include_unpublished)
   );
   return c.json(results);
 });
@@ -301,7 +323,7 @@ app.get("/:id", async (c) => {
     return notFound(c, "Photo");
   }
 
-  return c.json(normalizePhoto(row.results[0] as JsonRecord));
+  return c.json(presentPhoto(row.results[0] as JsonRecord, query.include_unpublished));
 });
 
 app.post("/", async (c) => {
@@ -310,16 +332,21 @@ app.post("/", async (c) => {
     return validation.response;
   }
 
+  const published = validation.data.published === true;
+  const files = await photoFiles(c.env, {
+    url: validation.data.url,
+    thumb_url: validation.data.thumb_url ?? await ensureThumb(c.env, validation.data.url, false),
+  }, published);
   const createdAt = nowIso();
-  const inserted = await c.env.DB.prepare(
+  await c.env.DB.prepare(
     `INSERT INTO photos (title, description, url, thumb_url, width, height, shot_at, camera, lens, settings, location, tags_json, published, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       validation.data.title ?? null,
       validation.data.description ?? null,
-      validation.data.url,
-      validation.data.thumb_url ?? null,
+      files.url,
+      files.thumb_url,
       validation.data.width ?? null,
       validation.data.height ?? null,
       validation.data.shot_at ?? null,
@@ -332,15 +359,12 @@ app.post("/", async (c) => {
       createdAt,
       createdAt
     )
-    .run();
+    .run().catch(async (error) => {
+      if (published) await removeUnusedPhotos(c.env, files);
+      throw error;
+    });
 
-  const id = Number(inserted.meta.last_row_id);
-  // A thumbnail made on upload is picked up when the client didn't send one.
-  if (id && validation.data.thumb_url == null) {
-    const thumb = await ensureThumb(c.env, validation.data.url, false);
-    if (thumb) await c.env.DB.prepare("UPDATE photos SET thumb_url = ? WHERE id = ?").bind(thumb, id).run();
-  }
-  if (id) await applyPhotoVisibility(c.env, id);
+  if (!published) await removeUnusedPhotos(c.env, files);
   return c.json({ ok: true, created_at: createdAt }, 201);
 });
 
@@ -392,7 +416,10 @@ app.post("/thumbs", async (c) => {
     for (const row of missing.slice(0, limit)) {
       const thumb = await ensureThumb(c.env, row.url);
       if (!thumb) { failed.push(row.id); continue; }
-      await c.env.DB.prepare("UPDATE photos SET thumb_url = ? WHERE id = ?").bind(thumb, row.id).run();
+      const result = await c.env.DB.prepare(
+        "UPDATE photos SET thumb_url = ? WHERE id = ? AND url IS ? AND (thumb_url IS NULL OR thumb_url = '' OR thumb_url = url)",
+      ).bind(thumb, row.id, row.url).run();
+      if (!result.meta.changes) { failed.push(row.id); continue; }
       await applyPhotoVisibility(c.env, row.id);
       const after = await c.env.DB.prepare("SELECT thumb_url FROM photos WHERE id = ?").bind(row.id).first<{ thumb_url: string }>();
       made.push({ id: row.id, thumb_url: after?.thumb_url ?? thumb });
@@ -401,87 +428,48 @@ app.post("/thumbs", async (c) => {
   return c.json({ ok: true, applied: apply, available: true, missing: missing.length - made.length, made, failed });
 });
 
-app.put("/:id", async (c) => {
+app.on(["PUT", "PATCH"], "/:id", async (c) => {
   const id = idParam(c);
   if (!id) return badId(c);
+  const replace = c.req.method === "PUT";
+  const validation = await readBody(c, replace ? photoUpdateSchema : photoPatchSchema);
+  if (!validation.ok) return validation.response;
 
-  const validation = await readBody(c, photoSchema);
-  if (!validation.ok) {
-    return validation.response;
+  const current = await c.env.DB.prepare("SELECT url, thumb_url, published, updated_at FROM photos WHERE id = ?")
+    .bind(id).first<{ url: string; thumb_url: string | null; published: number; updated_at: string | null }>();
+  if (!current) return notFound(c, "Photo");
+  const data = validation.data;
+  if (data.updated_at !== undefined && data.updated_at !== current.updated_at) {
+    return c.json({ error: "Couldn't save the photo." }, 409);
   }
-
-  const updatedAt = nowIso();
+  const published = data.published ?? Boolean(current.published);
+  const files = await photoFiles(c.env, {
+    url: data.url ?? current.url,
+    thumb_url: data.thumb_url ?? (replace ? null : current.thumb_url),
+  }, published);
+  // PUT clears omitted fields. PATCH keeps them.
+  const fields = { title: true, description: true, width: true, height: true, shot_at: true,
+    camera: true, lens: true, settings: true, location: true, tags: { column: "tags_json", to: mapJsonField } } as const;
+  const input = replace ? { ...Object.fromEntries(Object.keys(fields).map((key) => [key, null])), ...data } : data;
+  const { sets, params } = patchAssignments(input, fields);
+  sets.push("url = ?", "thumb_url = ?", "published = ?", "updated_at = ?");
+  const updatedAt = data.updated_at === undefined ? nowIso()
+    : new Date(Math.max(Date.now(), (Date.parse(current.updated_at ?? "") || 0) + 1)).toISOString();
   const result = await c.env.DB.prepare(
-    `UPDATE photos
-     SET title = ?, description = ?, url = ?, thumb_url = ?, width = ?, height = ?, shot_at = ?, camera = ?, lens = ?, settings = ?, location = ?, tags_json = ?, published = COALESCE(?, published), updated_at = ?
-     WHERE id = ?`
-  )
-    .bind(
-      validation.data.title ?? null,
-      validation.data.description ?? null,
-      validation.data.url,
-      validation.data.thumb_url ?? null,
-      validation.data.width ?? null,
-      validation.data.height ?? null,
-      validation.data.shot_at ?? null,
-      validation.data.camera ?? null,
-      validation.data.lens ?? null,
-      validation.data.settings ?? null,
-      validation.data.location ?? null,
-      mapJsonField(validation.data.tags),
-      keptPublished(validation.data.published),
-      updatedAt,
-      id
-    )
-    .run();
-
-  if (result.meta.changes === 0) {
-    return notFound(c, "Photo");
+    `UPDATE photos SET ${sets.join(", ")} WHERE id = ? AND updated_at IS ? AND url IS ? AND thumb_url IS ? AND published IS ?`,
+  ).bind(...params, files.url, files.thumb_url, Number(published), updatedAt, id, current.updated_at,
+    current.url, current.thumb_url, current.published).run().catch(async (error) => {
+      if (published) await removeUnusedPhotos(c.env, files);
+      throw error;
+    });
+  if (!result.meta.changes) {
+    await removeUnusedPhotos(c.env, files);
+    return c.json({ error: "Couldn't save the photo." }, 409);
   }
-
-  await applyPhotoVisibility(c.env, id);
-  return c.json({ ok: true, updated_at: updatedAt });
-});
-
-app.patch("/:id", async (c) => {
-  const id = idParam(c);
-  if (!id) return badId(c);
-
-  const validation = await readBody(c, photoPatchSchema);
-  if (!validation.ok) {
-    return validation.response;
+  if (!published || current.url !== files.url || current.thumb_url !== files.thumb_url) {
+    await removeUnusedPhotos(c.env, current);
   }
-
-  const { sets: updates, params } = patchAssignments(validation.data, {
-    title: true,
-    description: true,
-    url: true,
-    thumb_url: true,
-    width: true,
-    height: true,
-    shot_at: true,
-    camera: true,
-    lens: true,
-    settings: true,
-    location: true,
-    tags: { column: "tags_json", to: mapJsonField },
-    published: { to: publishedFlag },
-  });
-
-  const updatedAt = nowIso();
-  updates.push("updated_at = ?");
-  params.push(updatedAt);
-
-  const sql = `UPDATE photos SET ${updates.join(", ")} WHERE id = ?`;
-  params.push(id);
-
-  const result = await c.env.DB.prepare(sql).bind(...params).run();
-
-  if (result.meta.changes === 0) {
-    return notFound(c, "Photo");
-  }
-
-  await applyPhotoVisibility(c.env, id);
+  if (!published) await removeUnusedPhotos(c.env, files);
   return c.json({ ok: true, updated_at: updatedAt });
 });
 
@@ -489,14 +477,15 @@ app.delete("/:id", async (c) => {
   const id = idParam(c);
   if (!id) return badId(c);
 
-  const result = await c.env.DB.prepare("DELETE FROM photos WHERE id = ?")
+  const result = await c.env.DB.prepare("DELETE FROM photos WHERE id = ? RETURNING url, thumb_url")
     .bind(id)
-    .run();
+    .first<{ url: string; thumb_url: string | null }>();
 
-  if (result.meta.changes === 0) {
+  if (!result) {
     return notFound(c, "Photo");
   }
 
+  await removeUnusedPhotos(c.env, result);
   return c.json({ ok: true, id, deleted_at: nowIso() });
 });
 

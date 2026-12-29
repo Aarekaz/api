@@ -141,7 +141,7 @@ describe("documents routes", () => {
     const root = app();
     const doc = await (await root.request("/v1/documents", json({ kind: "writing", title: "Agent tools as API design", body: "# Agent tools as API design\n\nSchemas are product work.\n" }), env)).json() as { id: string; status: string };
     expect(doc.status).toBe("draft");
-    const published = await (await root.request(`/v1/documents/${doc.id}/publish`, { method: "POST" }, env)).json() as { status: string; post_id: number; visibility: string };
+    const published = await (await root.request(`/v1/documents/${doc.id}/publish`, json({ version: 1 }), env)).json() as { status: string; post_id: number; visibility: string };
     expect(published).toMatchObject({ status: "published", visibility: "public" });
     const post = await env.DB.prepare("SELECT * FROM posts WHERE id = ?").bind(published.post_id).first<{ slug: string; content: string; summary: string; published_at: string }>();
     expect(post?.slug).toBe("agent-tools-as-api-design");
@@ -154,10 +154,10 @@ describe("documents routes", () => {
     expect(after?.published_at).toBeNull();
 
     // Publishing again reuses the same post, and a second publish keeps the first date.
-    const again = await (await root.request(`/v1/documents/${doc.id}/publish`, { method: "POST" }, env)).json() as { post_id: number };
+    const again = await (await root.request(`/v1/documents/${doc.id}/publish`, json({ version: 3 }), env)).json() as { post_id: number };
     expect(again.post_id).toBe(published.post_id);
     const first = await env.DB.prepare("SELECT published_at FROM posts WHERE id = ?").bind(published.post_id).first<{ published_at: string }>();
-    await root.request(`/v1/documents/${doc.id}/publish`, { method: "POST" }, env);
+    await root.request(`/v1/documents/${doc.id}/publish`, json({ version: 4 }), env);
     const kept = await env.DB.prepare("SELECT published_at FROM posts WHERE id = ?").bind(published.post_id).first<{ published_at: string }>();
     expect(kept?.published_at).toBe(first?.published_at);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM posts").first()).toEqual({ n: 1 });
@@ -205,7 +205,7 @@ describe("documents routes", () => {
     const writing = await (await put({ kind: "writing", version: 1 })).json() as { kind: string; status: string; version: number };
     expect(writing).toMatchObject({ kind: "writing", status: "draft" });
 
-    await root.request(`/v1/documents/${note.id}/publish`, { method: "POST" }, env);
+    await root.request(`/v1/documents/${note.id}/publish`, json({ version: writing.version }), env);
     const refused = await put({ kind: "note", version: 3 });
     expect(refused.status).toBe(400);
 

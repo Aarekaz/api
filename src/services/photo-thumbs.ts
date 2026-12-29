@@ -17,12 +17,12 @@ const SUFFIX = "-thumb.webp";
 export const thumbKeyFor = (key: string) => key.replace(/\.[A-Za-z0-9]+$/, "") + SUFFIX;
 
 /**
- * Makes and stores the thumbnail of `key` (already in `bucket`). Answers its
+ * Makes a private thumbnail of `key` (read from `bucket`). Answers its
  * key, or null when there is no Images binding or the image can't be read.
  * A failure never fails the upload.
  */
 export async function makeThumb(env: Env, bucket: R2Bucket, key: string): Promise<string | null> {
-  if (!env.IMAGES) return null;
+  if (!env.IMAGES || !env.R2_PRIVATE) return null;
   try {
     const original = await bucket.get(key);
     if (!original) return null;
@@ -30,7 +30,7 @@ export async function makeThumb(env: Env, bucket: R2Bucket, key: string): Promis
       .transform({ width: THUMB_WIDTH, fit: "scale-down" })
       .output({ format: "image/webp", quality: 80 });
     const thumbKey = thumbKeyFor(key);
-    await bucket.put(thumbKey, await result.response().arrayBuffer(), { httpMetadata: { contentType: "image/webp" } });
+    await env.R2_PRIVATE.put(thumbKey, await result.response().arrayBuffer(), { httpMetadata: { contentType: "image/webp" } });
     return thumbKey;
   } catch (error) {
     console.error(`photo thumbnail failed (${key})`, error);

@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import type { Env } from "../types/env";
 import { parseJsonAs } from "../utils/json";
-import { fail, list } from "../lib/http";
+import { fail, failWith, list } from "../lib/http";
+import { SESSION_VOLUME_KG } from "../services/training";
 import { isDay } from "../utils/date";
 import { z } from "zod";
 import {
@@ -37,12 +38,13 @@ const text = (max = 120) => z.unknown().transform((v) => str(v, max));
 const number = z.unknown().transform(num);
 const isSet = <T>(v: T | null): v is T => v !== null;
 const Day = z.custom<string>(isDay);
+const MAX_EXERCISES = 40;
 
 const PickBody = z.object({ day: Day, routine_id: text(64) });
 const RoutineBody = z.object({
   name: text().refine(isSet),
   weekdays: z.unknown().transform(cleanWeekdays),
-  exercises: z.unknown().transform((v) => cleanExercises(v)),
+  exercises: z.preprocess((v) => Array.isArray(v) ? v : [], z.array(z.unknown()).max(MAX_EXERCISES)).transform(cleanExercises),
   position: number,
 });
 const SetBody = z.object({
@@ -64,8 +66,8 @@ export function cleanRpe(v: unknown): number | null {
 }
 
 /**
- * An edit's original time, so a corrected set keeps its place in the day (and
- * the day its start and end); anything else is null, and the set is stamped now.
+ * The original tap time, so an offline or corrected set keeps its place in the day.
+ * Older clients omit it and the set is stamped on receipt.
  */
 export function cleanDoneAt(v: unknown): string | null {
   if (typeof v !== "string" || v.length > 40) return null;
@@ -75,7 +77,7 @@ export function cleanDoneAt(v: unknown): string | null {
 
 export function cleanExercises(list: unknown): Exercise[] {
   if (!Array.isArray(list)) return [];
-  return list.slice(0, 40).flatMap((e: Record<string, unknown>) => {
+  return list.flatMap((e: Record<string, unknown>) => {
     const name = str(e?.name);
     if (!name) return [];
     const clamp = (v: number | null, lo: number, hi: number) => (v === null ? null : Math.min(Math.max(Math.round(v), lo), hi));
@@ -288,7 +290,7 @@ openApiRegistry.registerPath({
       name: z.string().min(1).max(120).openapi({ description: "What the routine is called: \"Legs\", \"Push\", \"Rest\"" }),
       weekdays: z.union([z.array(z.number().int().min(1).max(7)), z.string()]).optional()
         .openapi({ description: "1 (Monday) to 7, as a list or comma-separated. Empty or left out puts the routine in the rotation" }),
-      exercises: z.array(exerciseSchema.partial().extend({ name: z.string() })).max(40).optional().openapi({
+      exercises: z.array(exerciseSchema.partial().extend({ name: z.string() })).max(MAX_EXERCISES).optional().openapi({
         description: "Every exercise, in order (up to 40); the list replaces the old one. Empty or left out makes a rest day. "
           + "An exercise without a name is dropped",
       }),
@@ -325,7 +327,7 @@ openApiRegistry.registerPath({
       unit: z.string().max(8).nullable().optional().openapi({ description: "\"kg\" or \"lb\"" }),
       rpe: z.number().min(1).max(10).nullable().optional().openapi({ description: "How hard it felt, 1–10 (rounded to a half); left out or null for none" }),
       done_at: dateTimeSchema.nullable().optional().openapi({
-        description: "When the set was done. Only for correcting an earlier set, so it keeps its time; left out, the set is stamped now",
+        description: "When the set was done. Left out, the set is stamped now",
       }),
     })),
   },
@@ -480,7 +482,10 @@ app.put("/pick", async (c) => {
 /** Create or replace a routine. { id?, name, weekdays: [1..7], exercises: [...] } */
 app.put("/routines/:id", async (c) => {
   const parsed = await parseJsonAs(c.req.raw, RoutineBody);
-  if (!parsed.success) return fail(c, 400, "A routine needs a name");
+  if (!parsed.success) {
+    if (parsed.error.issues[0]?.path[0] === "exercises") return failWith(c, parsed.error);
+    return fail(c, 400, "A routine needs a name");
+  }
   const { name, ...body } = parsed.data;
   const id = c.req.param("id").slice(0, 64);
   const now = new Date().toISOString();
@@ -584,7 +589,7 @@ app.get("/history", async (c) => {
   const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
   const { results } = await c.env.DB.prepare(
     `SELECT s.day, s.routine_id, r.name AS routine, COUNT(*) AS sets, MIN(s.done_at) AS started_at, MAX(s.done_at) AS ended_at,
-            ROUND(SUM(COALESCE(s.weight, 0) * (CASE WHEN LOWER(s.unit) = 'lb' THEN 0.45359237 ELSE 1 END) * COALESCE(s.reps, 0))) AS volume FROM training_sets AS s
+            ${SESSION_VOLUME_KG} AS volume FROM training_sets AS s
      LEFT JOIN training_routines AS r ON r.id = s.routine_id WHERE s.day >= ? GROUP BY s.day, s.routine_id ORDER BY s.day DESC`,
   ).bind(since).all();
   return c.json({ days: results });

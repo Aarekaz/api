@@ -301,3 +301,12 @@ describe("recipes routes", () => {
     expect(await (await root.request(`/v1/recipes/tags/${encodeURIComponent("100% Butter")}`, send("DELETE"), env)).json()).toEqual({ changed: 1 });
   });
 });
+
+it("keeps long ingredient endings and text around HTML instruction blocks", () => {
+  const ingredient = "1 cup " + "a".repeat(500) + " plus the garnish";
+  expect(parseIngredient(ingredient).text).toBe(ingredient);
+  const json = JSON.stringify({ "@type": "Recipe", name: "Tea", recipeIngredient: [ingredient],
+    recipeInstructions: "Set aside the lid. <p>Mix the tea.</p>Serve chilled." });
+  const { recipe } = extractRecipe('<script type="application/ld+json">' + json + '</script>', "https://example.invalid");
+  expect(recipe.steps.map(step => step.text)).toEqual(["Set aside the lid.", "Mix the tea.", "Serve chilled."]);
+});

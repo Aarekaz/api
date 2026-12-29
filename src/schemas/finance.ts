@@ -98,6 +98,9 @@ export const financeEquityGrantSchema = z.object({
 });
 
 export const financePlanSchema = z.object({
+  expected_updated_at: z.string().datetime().nullable().optional().openapi({
+    description: "Revision from GET. Use null for first creation. Stale revisions return 409.",
+  }),
   offer: financeOfferSchema.optional().openapi({ description: "The job offer. Left out, it goes back to the default offer" }),
   budget: financeBudgetSchema.optional().openapi({ description: "The monthly budget. Left out, it goes back to the default budget" }),
   equity: z.array(financeEquityGrantSchema).optional().openapi({ description: "Equity grants. Left out, none" }),

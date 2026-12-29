@@ -61,7 +61,7 @@ describe("private photos", () => {
 
   it("keeps a hidden photo private, copies it out on publish and removes the copy on unpublish", async () => {
     const { media, vault, call, row } = setup();
-    await vault.r2.put(`photos/${NAME}`, new Uint8Array([9]).buffer, { httpMetadata: { contentType: "image/jpeg" } });
+    await vault.r2.put(`photos/${NAME}`, new Uint8Array([255,216,255,217]).buffer, { httpMetadata: { contentType: "image/jpeg" } });
     expect((await call("POST", "/", { url: PRIVATE, title: "Dusk", published: false })).status).toBe(201);
     expect(row(1).url).toBe(PRIVATE);
     expect(media.objects.size).toBe(0);
@@ -108,5 +108,68 @@ describe("private photos", () => {
     const { call, row } = setup();
     await call("POST", "/", { url: PUBLIC, published: false });
     expect(row(1).url).toBe(PUBLIC);
+  });
+});
+
+describe("public image derivatives", () => {
+  const tagged = new Uint8Array([255,216,255,225,0,5,71,80,83,255,217]);
+  const clean = new Uint8Array([255,216,255,217]);
+  const thumb = NAME.replace(".jpg", "-thumb.jpg");
+  const location = "40.7128, -74.0060";
+
+  it.each(["POST", "PUT", "PATCH"])("strips the original, thumbnail and public location on %s", async (method) => {
+    const { vault, media, call } = setup();
+    const up = await (await call("POST", "/upload", tagged,
+      { "Content-Type": "image/jpeg", "Content-Length": String(tagged.length) })).json() as { key: string; url: string };
+    await vault.r2.put("photos/" + thumb, tagged.buffer);
+    const body = { url: up.url, thumb_url: PRIVATE.replace(NAME, thumb), location };
+    if (method !== "POST") expect((await call("POST", "/", body)).status).toBe(201);
+    expect(media.objects.size).toBe(0);
+    const result = await call(method, method === "POST" ? "/" : "/1", { ...body, published: true });
+    expect(result.ok).toBe(true);
+    for (const key of [up.key, "photos/" + thumb]) {
+      expect(new Uint8Array(media.objects.get(key)!.data)).toEqual(clean);
+      expect(new Uint8Array(vault.objects.get(key)!.data)).toEqual(tagged);
+    }
+    expect(await (await call("GET", "/")).json()).toMatchObject([{ location: null }]);
+    expect(await (await call("GET", "/1")).json()).toMatchObject({ location: null });
+    expect(await (await call("GET", "/1?include_unpublished=1")).json()).toMatchObject({ location });
+  });
+
+  it("backs up a legacy public-only upload before replacing the unsafe copy", async () => {
+    const { vault, media, call } = setup();
+    await media.r2.put("photos/" + NAME, tagged.buffer);
+    expect((await call("POST", "/", { url: PUBLIC, published: true })).status).toBe(201);
+    expect(new Uint8Array(vault.objects.get("photos/" + NAME)!.data)).toEqual(tagged);
+    expect(new Uint8Array(media.objects.get("photos/" + NAME)!.data)).toEqual(clean);
+  });
+
+  it("leaves both files and the record private if a thumbnail cannot be sanitized", async () => {
+    const { vault, media, call, row } = setup();
+    await vault.r2.put("photos/" + NAME, tagged.buffer);
+    await vault.r2.put("photos/" + thumb, new Uint8Array([255,216,255,225,1]).buffer);
+    await call("POST", "/", { url: PRIVATE, thumb_url: PRIVATE.replace(NAME, thumb) });
+    expect((await call("PATCH", "/1", { published: true })).status).toBe(415);
+    expect(row(1)).toEqual({ url: PRIVATE, published: 0 });
+    expect(media.objects.size).toBe(0);
+  });
+
+  it("refuses stale reviews after the photo changes", async () => {
+    const { vault, media, call } = setup();
+    await vault.r2.put("photos/" + NAME, tagged.buffer);
+    const created = await (await call("POST", "/", { url: PRIVATE })).json() as { created_at: string };
+    await call("PATCH", "/1", { title: "Other tab", updated_at: created.created_at });
+    expect((await call("PATCH", "/1", { published: true, updated_at: created.created_at })).status).toBe(409);
+    expect(media.objects.size).toBe(0);
+  });
+
+  it("never falls back to public storage on missing private bindings", async () => {
+    const { env, media, call } = setup();
+    delete env.R2_PRIVATE;
+    const headers = { "Content-Type": "image/jpeg", "Content-Length": String(tagged.length) };
+    expect((await call("POST", "/upload", tagged, headers)).status).toBe(503);
+    const token = await (await call("POST", "/presign")).json() as { uploadToken: string };
+    expect((await call("PUT", "/upload-presigned", tagged, { ...headers, "X-Upload-Token": token.uploadToken })).status).toBe(503);
+    expect(media.objects.size).toBe(0);
   });
 });

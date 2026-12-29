@@ -32,6 +32,7 @@ function r2() {
         const o = objects.get(key);
         return o ? { body: o.data, httpMetadata: { contentType: o.contentType }, arrayBuffer: async () => o.data.slice().buffer } : null;
       },
+      async delete(key: string) { objects.delete(key); },
       async head(key: string) {
         return objects.has(key) ? { key } : null;
       },
@@ -56,7 +57,7 @@ function setup(options: { privateBucket?: boolean } = {}) {
   return { env, root, upload, send, priv, pub };
 }
 
-const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
 type Uploaded = { ref: string; url: string; content_type: string; size: number };
 type Captured = { ok: boolean; document?: { id: string; title: string; folder: string }; link?: unknown };
 
@@ -141,7 +142,7 @@ describe("note photos", () => {
     })).json() as { id: string; version: number };
     expect(pub.objects.size).toBe(0);
 
-    const published = await (await send(`/v1/documents/${created.id}/publish`, "POST")).json() as { post_id: number; body: string; version: number };
+    const published = await (await send(`/v1/documents/${created.id}/publish`, "POST", { version: created.version })).json() as { post_id: number; body: string; version: number };
     const publicKey = `blog/${photo.ref}`;
     expect(pub.objects.get(publicKey)?.data).toEqual(JPEG);
     expect(pub.objects.get(publicKey)?.cacheControl).toContain("public");
@@ -168,5 +169,51 @@ describe("note photos", () => {
     // A photo whose original is gone keeps its address rather than failing the publish.
     const { env } = setup();
     expect(await publishNotePhotos(env, md)).toBe(md);
+  });
+});
+
+describe("writing revisions and their public files", () => {
+  it.each(["save", "delete", "unpublish"])("doesn't put a stale preview or its photo on the site after a %s", async (action) => {
+    const { send, upload, pub, priv, env } = setup();
+    const photo = await (await upload(JPEG)).json() as Uploaded;
+    const doc = await (await send("/v1/documents", "POST", {
+      kind: "writing", title: "Draft", body: `Draft\n\n![](${photo.url})`,
+    })).json() as { id: string; version: number };
+    const path = `/v1/documents/${doc.id}`;
+    expect((await send(path + "/publish", "POST", {})).status).toBe(400);
+    const get = priv.bucket.get.bind(priv.bucket);
+    priv.bucket.get = (async (key: string) => {
+      const result = action === "save" ? await send(path, "PUT", { version: doc.version, body: "Newer" })
+        : action === "unpublish" ? await send(path + "/unpublish", "POST") : await send(path, "DELETE");
+      expect(result.status).toBe(200);
+      return get(key);
+    }) as R2Bucket["get"];
+    expect((await send(path + "/publish", "POST", { version: doc.version })).status).toBe(409);
+    expect(pub.objects.size).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM posts").first()).toEqual({ count: 0 });
+    if (action === "save") expect((await send(path + "/publish", "POST", { version: doc.version })).status).toBe(409);
+  });
+
+  it.each(["unpublish", "save"])("a later %s wins even if the first save is copying a photo", async (action) => {
+    const { send, upload, pub, priv, env } = setup();
+    const photo = await (await upload(JPEG)).json() as Uploaded;
+    const created = await (await send("/v1/documents", "POST", { kind: "writing", title: "Live", body: "Before" })).json() as { id: string };
+    const path = `/v1/documents/${created.id}`;
+    const live = await (await send(path + "/publish", "POST", { version: 1 })).json() as { version: number; post_id: number };
+    expect((await send(path, "DELETE")).status).toBe(409);
+    const put = pub.bucket.put.bind(pub.bucket);
+    pub.bucket.put = (async (key: string, data: ArrayBuffer) => {
+      const result = action === "save" ? await send(path, "PUT", { version: live.version + 1, body: "Newer" })
+        : await send(path + "/unpublish", "POST");
+      expect(result.status).toBe(200);
+      return put(key, data);
+    }) as R2Bucket["put"];
+    expect((await send(path, "PUT", { version: live.version, body: `Older\n\n![](${photo.url})` })).status).toBe(200);
+    const post = await env.DB.prepare("SELECT content, published_at FROM posts WHERE id = ?").bind(live.post_id)
+      .first<{ content: string; published_at: string | null }>();
+    if (action === "save") expect(post?.content).toBe("Newer");
+    else expect(post?.published_at).toBeNull();
+    expect(pub.objects.size).toBe(0);
+    expect(priv.objects.has(photo.ref)).toBe(true);
   });
 });

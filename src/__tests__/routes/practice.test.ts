@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { testD1 } from "../helpers/d1";
 import type { Env } from "../../types/env";
 import { requireAuth } from "../../middleware/auth";
-import { createDocument, saveDocument, setPublished } from "../../services/documents";
+import { createDocument, insertDocument, saveDocument, setPublished } from "../../services/documents";
 import { practiceSnapshot } from "../../schemas/practice";
 import practice from "../../routes/practice";
 
@@ -105,12 +105,12 @@ describe("Private practice", () => {
     await saveDocument(env, id, { version: 4, body: "# B\n\nConcise." }, date(5));
     await saveDocument(env, id, { version: 5, title: "C", body: "# C\n\nConcise.\n" }, date(6));
     await expect(saveDocument(env, id, { version: 4, body: "Rejected" }, date(7))).rejects.toMatchObject({ status: 409 });
-    await setPublished(env, id, true, date(8));
+    await setPublished(env, id, true, 6, date(8));
     await createDocument(env, { kind: "note", body: "No writing credit" }, date(9));
     await createDocument(env, { kind: "writing", body: "A new piece." }, date(10));
     await createDocument(env, { kind: "writing", body: "A second piece." }, date(10));
-    const imported = await createDocument(env, { kind: "writing", body: "An import." }, date(11), "vault:writing");
-    await saveDocument(env, imported.id, { version: 1, body: "A revision." }, date(12));
+    const imported = await insertDocument(env, { kind: "writing", body: "An import." }, date(11), "vault:writing");
+    await saveDocument(env, imported.row.id, { version: 1, body: "A revision." }, date(12));
     const { days } = await get();
     expect(days.filter(d => d.written).map(d => d.day)).toEqual(["2027-01-03", "2027-01-05", "2027-01-10", "2027-01-12"]);
     expect(days.filter(d => d.published).map(d => d.day)).toEqual(["2027-01-08"]);

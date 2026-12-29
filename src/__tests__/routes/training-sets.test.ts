@@ -13,10 +13,24 @@ function setup() {
   const get = async <T>(path: string) => (await request(path)).json() as Promise<T>;
   const post = (body: unknown) =>
     root.request("/v1/training/sets", { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }, env);
-  return { db, request, get, post };
+  const putRoutine = (body: unknown) =>
+    root.request("/v1/training/routines/r", { method: "PUT", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }, env);
+  return { db, request, get, post, putRoutine };
 }
 
 type Row = { day: string; exercise: string; set_number: number; reps: number | null; weight: number | null; rpe: number | null; done_at: string };
+
+it("keeps all 40 exercises and rejects a 41st before replacing a routine", async () => {
+  const { get, putRoutine } = setup();
+  const exercises = Array.from({ length: 40 }, (_, i) => ({ name: `Move ${i + 1}` }));
+  expect((await putRoutine({ name: "Original", exercises })).status).toBe(200);
+  const rejected = await putRoutine({ name: "Replacement", exercises: [...exercises, { name: "Extra" }] });
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toMatchObject({ error: { code: "invalid", message: expect.stringMatching(/exercises.*40/) } });
+  const saved = await get<{ routines: { name: string; exercises: { name: string }[] }[] }>("/v1/training/routines");
+  expect(saved.routines[0].name).toBe("Original");
+  expect(saved.routines[0].exercises.map((e) => e.name)).toEqual(exercises.map((e) => e.name));
+});
 
 describe("training sets: RPE and edits", () => {
   it("cleans RPE to 1–10 in half steps and drops anything that isn't a number", () => {

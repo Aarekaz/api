@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import type { Env } from "../types/env";
 import { parseJsonAs } from "../utils/json";
-import { cursorFrom, fail as failWithMessage, appErrors, later, limitFrom, list, objectBody, page } from "../lib/http";
+import { body, cursorFrom, fail as failWithMessage, appErrors, later, limitFrom, list, objectBody, page } from "../lib/http";
 import {
   DocumentError,
   captureToInbox,
@@ -78,9 +78,9 @@ locked (journal entries; never shown to agents), public (published writing). The
 don't read out or quote private or locked documents unless the owner asks. Leave \`visibility\` out when you write.
 
 **What is public.** Notes are private: nothing in a note is shown on anuragd.me. Only writing (\`kind\` writing) can go on the site, \
-as a post: POST /v1/documents/{id}/publish copies it (and public copies of its photos) to /v1/posts. Writing is always created \
+as a post: POST /v1/documents/{id}/publish with the reviewed version copies it (and public copies of its photos) to /v1/posts. Writing is always created \
 as a draft. Agents never publish: only the owner publishes, after a two-step confirm. Saving a piece that is already published \
-updates the live post at once, so don't edit published writing unless asked. Deleting a published piece leaves its post up: \
+updates the live post at once, so don't edit published writing unless asked. Deleting a published piece is refused: \
 unpublish first.`,
 });
 const listedDocument = documentSummarySchema.extend({
@@ -186,6 +186,7 @@ openApiRegistry.registerPath({
   responses: { ...structuredOkResponses(okSchema), ...notFound },
 });
 
+const publication = z.object({ version: z.number().int().positive() });
 for (const [action, summary] of [
   ["publish", "Publish document to the website"],
   ["unpublish", "Unpublish document"],
@@ -196,8 +197,8 @@ for (const [action, summary] of [
     tags: [TAG],
     summary,
     security: authSecurity,
-    request: { params: idParams },
-    responses: { ...structuredOkResponses(documentSchema), ...notFound },
+    request: { params: idParams, ...(action === "publish" ? { body: openApiJsonRequestBody(publication) } : {}) },
+    responses: { ...structuredOkResponses(documentSchema), ...notFound, 409: openApiResponse(structuredErrorSchema, "The document changed since you loaded it") },
   });
 }
 
@@ -361,7 +362,8 @@ app.delete("/:id", async (c) => {
 });
 
 app.post("/:id/publish", async (c) => {
-  return c.json(present(await setPublished(c.env, c.req.param("id"), true)));
+  const { version } = await body(c, publication);
+  return c.json(present(await setPublished(c.env, c.req.param("id"), true, version)));
 });
 
 app.post("/:id/unpublish", async (c) => {

@@ -1,7 +1,7 @@
 import { JOURNAL_WHEN } from "./journal-words";
-import { activePassageQuery, linkedDraftQuery, recentPassage, type Passage } from "./writing-signal";
 import type { Env } from "../types/env";
-import { publishNotePhotos } from "./note-photos";
+import { activePassageQuery, linkedDraftQuery, recentPassage, type Passage } from "./writing-signal";
+import { publishNotePhotos, removeUnusedNotePhotos } from "./note-photos";
 import {
   type DocumentKind,
   type DocumentStatus,
@@ -64,6 +64,8 @@ export async function listDocuments(env: Env, query: {
   kind?: string; folder?: string; updatedSince?: string; includeBody?: boolean; includeDeleted?: boolean; limit?: number;
   after?: [string, string] | null;
 }) {
+  // Reading Trail opens stay in Discover/Finished until explicitly saved.
+  // A direct Reader or highlight lookup by document ID remains possible.
   const where: string[] = ["(source IS NULL OR source NOT GLOB 'trail:*')"];
   const binds: unknown[] = [];
   if (!query.includeDeleted) where.push("deleted_at IS NULL");
@@ -138,6 +140,7 @@ export async function insertDocument(env: Env, input: DocumentInput, now: Date, 
   let visibility = (input.visibility ?? (kind === "journal" ? "locked" : "private")) as Visibility;
   if (!VISIBILITIES.includes(visibility)) throw new DocumentError("Unknown visibility", 400);
   if (kind === "journal") visibility = "locked";
+  if (visibility === "public") visibility = "private";
   const status: DocumentStatus | null = kind === "writing" ? "draft" : null;
   const frontmatter = input.frontmatter && typeof input.frontmatter === "object" ? JSON.stringify(input.frontmatter) : null;
 
@@ -165,7 +168,7 @@ export async function insertDocument(env: Env, input: DocumentInput, now: Date, 
   }
   if (source && !result.meta.changes) {
     const existing = await env.DB.prepare("SELECT * FROM documents WHERE source = ? AND deleted_at IS NULL").bind(source).first<DocumentRow>();
-    if (!existing) throw new DocumentError("Document not found", 404);
+    if (!existing || existing.kind !== kind) throw new DocumentError("Document not found", 404);
     return { row: existing, created: false };
   }
   return { row: await getDocument(env, id), created: true };
@@ -201,31 +204,49 @@ export async function saveDocument(env: Env, id: string, input: DocumentInput, n
   if (!VISIBILITIES.includes(visibility)) throw new DocumentError("Unknown visibility", 400);
   if (kind === "journal") visibility = "locked";
   else if (current.kind === "journal" && visibility === "locked") visibility = "private";
-  if (kind !== "writing" && visibility === "public") visibility = "agents";
+  if (status === "published") visibility = "public";
+  else if (visibility === "public") visibility = "agents";
   const frontmatter = input.frontmatter && typeof input.frontmatter === "object"
     ? JSON.stringify(input.frontmatter) : current.frontmatter_json;
   const stamp = now.toISOString();
 
-  const [, update] = await env.DB.batch([
+  const [, update] = await env.DB.batch<DocumentRow>([
     env.DB.prepare(
       "INSERT OR IGNORE INTO document_versions (document_id, version, title, body, frontmatter_json, saved_at) VALUES (?, ?, ?, ?, ?, ?)",
     ).bind(id, current.version, current.title, current.body, current.frontmatter_json, current.updated_at),
     env.DB.prepare(
       `UPDATE documents SET kind = ?, status = ?, title = ?, body = ?, folder = ?, visibility = ?, frontmatter_json = ?, updated_at = ?, version = version + 1
-       WHERE id = ? AND version = ? AND deleted_at IS NULL`,
+       WHERE id = ? AND version = ? AND deleted_at IS NULL RETURNING *`,
     ).bind(kind, status, title, body, folder, visibility, frontmatter, stamp, id, expected),
   ]);
-  // Only one row can match (id + version); the search index trigger adds its own rows to the count, so test for none.
-  if ((update.meta?.changes ?? 0) === 0) throw new DocumentError("This document changed since you loaded it", 409);
-  const saved = await getDocument(env, id);
-  if (saved.kind === "writing" && saved.status === "published" && saved.post_id) await syncPost(env, saved, true, now);
-  return saved;
+  const saved = update.results[0];
+  if (!saved) throw new DocumentError("This document changed since you loaded it", 409);
+  if (saved.kind !== "writing" || saved.status !== "published" || !saved.post_id) return saved;
+
+  // Image work can outlive a later save or unpublish. Only refresh the still-live
+  // post of this exact revision. An autosave can never set published_at.
+  try {
+    const content = await publishNotePhotos(env, postContent(saved.body), () => stillCurrent(env, saved));
+    const result = await env.DB.prepare(
+      `UPDATE posts SET title = ?, summary = ?, content = ?, updated_at = ?
+       WHERE id = ? AND published_at IS NOT NULL AND EXISTS (${reviewedWriting})`,
+    ).bind(saved.title, summarize(saved.body), content, stamp, saved.post_id, ...revision(saved)).run();
+    return result.meta.changes ? saved : getDocument(env, id);
+  } finally {
+    await removeUnusedNotePhotos(env, current.body, saved.body);
+  }
 }
 
 export async function deleteDocument(env: Env, id: string, now = new Date()) {
-  const result = await env.DB.prepare("UPDATE documents SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
-    .bind(now.toISOString(), now.toISOString(), id).run();
-  if ((result.meta?.changes ?? 0) !== 1) throw new DocumentError("Document not found", 404);
+  const result = await env.DB.prepare(
+    `UPDATE documents SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL
+     AND status IS NOT 'published'
+     AND NOT EXISTS (SELECT 1 FROM posts WHERE id = documents.post_id AND published_at IS NOT NULL)`,
+  ).bind(now.toISOString(), now.toISOString(), id).run();
+  if (!result.meta.changes) {
+    const doc = await getDocument(env, id);
+    throw new DocumentError(`Unpublish “${doc.title}” before deleting it.`, 409);
+  }
 }
 
 /** First paragraph of plain text, for the post summary. */
@@ -241,63 +262,62 @@ export function postContent(body: string): string {
   return body.replace(/^#\s+.*\n+/, "");
 }
 
-/**
- * The writes that create or update the site's post for a piece of writing,
- * and SQL for that post's id (usable in the same batch, before the insert has
- * an id to hand back). Reads first: whether the post still exists, and
- * whether the slug is taken.
- */
-async function postWrites(env: Env, doc: DocumentRow, published: boolean, now: Date) {
-  const stamp = now.toISOString();
-  // Photos from notes are private; what goes on the site points at public copies.
-  const content = published ? await publishNotePhotos(env, postContent(doc.body)) : postContent(doc.body);
-  const live = doc.post_id ? await env.DB.prepare("SELECT id FROM posts WHERE id = ?").bind(doc.post_id).first<{ id: number }>() : null;
-  if (live) {
-    return {
-      statements: [env.DB.prepare(
-        `UPDATE posts SET title = ?, summary = COALESCE(?, summary), content = ?,
-           published_at = CASE WHEN ? THEN COALESCE(published_at, ?) ELSE NULL END, updated_at = ? WHERE id = ?`,
-      ).bind(doc.title, summarize(doc.body), content, published ? 1 : 0, stamp, stamp, live.id)],
-      postId: { sql: "?", args: [live.id] as unknown[] },
-    };
-  }
-  let slug = doc.slug;
-  const clash = await env.DB.prepare("SELECT id FROM posts WHERE slug = ?").bind(slug).first<{ id: number }>();
-  if (clash) slug = `${slug}-${doc.id.slice(-4).toLowerCase()}`;
-  return {
-    statements: [env.DB.prepare(
-      `INSERT INTO posts (slug, title, summary, content, tags_json, published_at, pinned, created_at, updated_at)
-       VALUES (?, ?, ?, ?, NULL, ?, 0, ?, ?)`,
-    ).bind(slug, doc.title, summarize(doc.body), content, published ? stamp : null, stamp, stamp)],
-    postId: { sql: "(SELECT id FROM posts WHERE slug = ?)", args: [slug] as unknown[] },
-  };
-}
+const reviewedWriting = `SELECT 1 FROM documents WHERE id = ? AND version = ? AND kind = 'writing'
+  AND status IS ? AND post_id IS ? AND deleted_at IS NULL`;
+const revision = (doc: DocumentRow) => [doc.id, doc.version, doc.status, doc.post_id];
+const stillCurrent = async (env: Env, doc: DocumentRow) =>
+  Boolean(await env.DB.prepare(reviewedWriting).bind(...revision(doc)).first());
 
-/** Creates or updates the site's post for a piece of writing. */
-async function syncPost(env: Env, doc: DocumentRow, published: boolean, now: Date): Promise<void> {
-  const { statements } = await postWrites(env, doc, published, now);
-  await env.DB.batch(statements);
-}
-
-/**
- * Publishing puts the writing on anuragd.me through the posts table the site
- * already reads. The post and the document change in one batch, so a failure
- * never leaves a post the document doesn't know about.
- */
-export async function setPublished(env: Env, id: string, published: boolean, now = new Date()): Promise<DocumentRow> {
+/** The post and its document change in one transaction, both conditional on the reviewed revision. */
+export async function setPublished(env: Env, id: string, published: boolean, version?: number, now = new Date()): Promise<DocumentRow> {
   const doc = await getDocument(env, id);
   if (doc.kind !== "writing") throw new DocumentError("Only writing can be published", 400);
-  if (!published && !doc.post_id) return doc;
-  const { statements, postId } = await postWrites(env, doc, published, now);
-  await env.DB.batch([
-    ...statements,
-    env.DB.prepare(
-      `UPDATE documents SET status = ?, visibility = ?, post_id = ${postId.sql}, updated_at = ?, version = version + 1 WHERE id = ?`,
-    ).bind(published ? "published" : "draft", published ? "public" : "agents", ...postId.args, now.toISOString(), id),
-  ]);
-  return getDocument(env, id);
+  if (version !== undefined && version !== doc.version) throw new DocumentError("This document changed since you loaded it", 409);
+  const stamp = now.toISOString();
+  // A first publication can still be preparing images. Even a hide that
+  // finds no post must invalidate that pending publication's revision.
+  if (!published && !doc.post_id) {
+    const hidden = await env.DB.prepare(
+      "UPDATE documents SET version = version + 1, updated_at = ? WHERE id = ? AND version = ? AND deleted_at IS NULL RETURNING *",
+    ).bind(stamp, id, doc.version).first<DocumentRow>();
+    if (!hidden) throw new DocumentError("This document changed since you loaded it", 409);
+    return hidden;
+  }
+  try {
+    const content = published ? await publishNotePhotos(env, postContent(doc.body), () => stillCurrent(env, doc)) : postContent(doc.body);
+    let write: D1PreparedStatement;
+    if (doc.post_id) {
+      write = env.DB.prepare(
+        `UPDATE posts SET title = ?, summary = ?, content = ?,
+         published_at = CASE WHEN ? THEN COALESCE(published_at, ?) ELSE NULL END, updated_at = ?
+         WHERE id = ? AND EXISTS (${reviewedWriting})`,
+      ).bind(doc.title, summarize(doc.body), content, Number(published), stamp, stamp, doc.post_id, ...revision(doc));
+    } else {
+      const clash = await env.DB.prepare("SELECT id FROM posts WHERE slug = ?").bind(doc.slug).first();
+      const slug = clash ? `${doc.slug}-${id.slice(-4).toLowerCase()}` : doc.slug;
+      write = env.DB.prepare(
+        `INSERT INTO posts (slug, title, summary, content, published_at, created_at, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (${reviewedWriting})`,
+      ).bind(slug, doc.title, summarize(doc.body), content, stamp, stamp, stamp, ...revision(doc));
+    }
+    // changes() is the preceding post write in this transaction. A losing
+    // publish must neither attach another post nor advance the document.
+    const [, result] = await env.DB.batch<DocumentRow>([
+      write,
+      env.DB.prepare(
+        `UPDATE documents SET status = ?, visibility = ?, post_id = COALESCE(post_id, last_insert_rowid()),
+         updated_at = ?, version = version + 1 WHERE id = ? AND changes() = 1 RETURNING *`,
+      ).bind(published ? "published" : "draft", published ? "public" : "agents", stamp, id),
+    ]);
+    if (!result.results[0]) throw new DocumentError("This document changed since you loaded it", 409);
+    return result.results[0];
+  } finally {
+    await removeUnusedNotePhotos(env, doc.body);
+  }
 }
 
+// Direct owner search keeps its existing scope. Ask has a narrower, explicit
+// scope applied before FTS snippets are returned or the result limit is used.
 export function searchStatement(env: Env, q: string, limit: number, ask?: { journal: boolean }) {
   const terms = q.replace(/["*()^:]/g, " ").split(/\s+/).filter(Boolean).slice(0, 8);
   if (terms.length === 0) return env.DB.prepare("SELECT 1 WHERE 0");

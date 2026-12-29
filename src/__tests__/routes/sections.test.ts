@@ -178,7 +178,7 @@ describe("/v1/sections", () => {
   it("never touches writing or the site's posts", async () => {
     const { send, note, db } = setup();
     const draft = await note("Essay", "Library", "writing");
-    await send(`/v1/documents/${draft.id}/publish`, "POST");
+    await send(`/v1/documents/${draft.id}/publish`, "POST", { version: draft.version });
     const postsBefore = JSON.stringify(db.prepare("SELECT * FROM posts").all());
     const docBefore = JSON.stringify(db.prepare("SELECT * FROM documents WHERE id = ?").get(draft.id));
     await note("A note", "Library");

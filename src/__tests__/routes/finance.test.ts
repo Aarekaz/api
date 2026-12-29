@@ -164,3 +164,20 @@ describe("finance route", () => {
     expect(body.error).toBe("Validation error");
   });
 });
+
+it("protects the first save and rejects a later replacement based on a stale revision", async () => {
+  const { testD1 } = await import("../helpers/d1");
+  const { db, DB } = testD1({ migrations: "all" });
+  const save = (expected: string | null, notes: string) => financeRoute.request("/", {
+    method: "PUT", body: JSON.stringify({ expected_updated_at: expected, notes }),
+  }, { DB } as Env);
+  try {
+    const first = await save(null, "Original");
+    const { updated_at } = await first.json() as { updated_at: string };
+    expect(updated_at).toBeTruthy();
+    expect((await save(null, "Unexpected defaults")).status).toBe(409);
+    expect((await save(updated_at, "More recent")).status).toBe(200);
+    expect((await save(updated_at, "Stale")).status).toBe(409);
+    expect(db.prepare("SELECT notes FROM finance_plan").get()).toMatchObject({ notes: "More recent" });
+  } finally { db.close(); }
+});

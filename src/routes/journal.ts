@@ -19,7 +19,7 @@ import {
   structuredErrorSchema,
   structuredOkResponses,
 } from "../schemas/openapi";
-import { createDocument, deleteDocument, DocumentError, getDocument, saveDocument, type DocumentRow } from "../services/documents";
+import { insertDocument, deleteDocument, DocumentError, getDocument, saveDocument, type DocumentRow } from "../services/documents";
 import { DAY, dayAtOffset, dayInZone, shiftDay } from "../utils/date";
 import { JOURNAL_WHEN, countWords, recordWords, wordsBetween } from "../services/journal-words";
 
@@ -378,9 +378,13 @@ app.post("/", async (c) => {
     happened_at: happened, place: input.place ?? null, ...feelings(input, {}),
     attachments: input.attachments ?? [], source, external_id: input.external_id ?? null, prompt: input.prompt ?? null,
   };
-  const row = await createDocument(c.env, {
+  // The lookup above covers older entries. The unique receipt also covers two
+  // retries arriving before either one has completed its insert.
+  const receipt = input.external_id ? `journal:${source}:${input.external_id}` : null;
+  const { row, created } = await insertDocument(c.env, {
     kind: "journal", title: happened.slice(0, 16).replace("T", " "), body: input.body, folder: "Journal", frontmatter,
-  });
+  }, new Date(), receipt);
+  if (!created) return c.json(presentEntry(row), 200);
   await countLater(c, row);
   return c.json(presentEntry(row), 201);
 });
