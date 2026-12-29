@@ -27,6 +27,7 @@ export interface DocumentRow {
   created_at: string;
   updated_at: string;
   version: number;
+  published_version?: number | null;
   deleted_at: string | null;
 }
 
@@ -36,7 +37,7 @@ export class DocumentError extends Error {
   }
 }
 
-const LIST_COLUMNS = "id, kind, folder, title, slug, visibility, status, post_id, source, created_at, updated_at, version";
+const LIST_COLUMNS = "id, kind, folder, title, slug, visibility, status, post_id, source, created_at, updated_at, version, published_version";
 
 export function present(row: DocumentRow, includeBody = true) {
   return {
@@ -53,6 +54,7 @@ export function present(row: DocumentRow, includeBody = true) {
     created_at: row.created_at,
     updated_at: row.updated_at,
     version: row.version,
+    published_version: row.published_version ?? null,
   };
 }
 
@@ -221,20 +223,8 @@ export async function saveDocument(env: Env, id: string, input: DocumentInput, n
   ]);
   const saved = update.results[0];
   if (!saved) throw new DocumentError("This document changed since you loaded it", 409);
-  if (saved.kind !== "writing" || saved.status !== "published" || !saved.post_id) return saved;
-
-  // Image work can outlive a later save or unpublish. Only refresh the still-live
-  // post of this exact revision. An autosave can never set published_at.
-  try {
-    const content = await publishNotePhotos(env, postContent(saved.body), () => stillCurrent(env, saved));
-    const result = await env.DB.prepare(
-      `UPDATE posts SET title = ?, summary = ?, content = ?, updated_at = ?
-       WHERE id = ? AND published_at IS NOT NULL AND EXISTS (${reviewedWriting})`,
-    ).bind(saved.title, summarize(saved.body), content, stamp, saved.post_id, ...revision(saved)).run();
-    return result.meta.changes ? saved : getDocument(env, id);
-  } finally {
-    await removeUnusedNotePhotos(env, current.body, saved.body);
-  }
+  // Edits to a published piece stay private until explicitly published again.
+  return saved;
 }
 
 export async function deleteDocument(env: Env, id: string, now = new Date()) {
@@ -278,10 +268,17 @@ export async function setPublished(env: Env, id: string, published: boolean, ver
   // finds no post must invalidate that pending publication's revision.
   if (!published && !doc.post_id) {
     const hidden = await env.DB.prepare(
-      "UPDATE documents SET version = version + 1, updated_at = ? WHERE id = ? AND version = ? AND deleted_at IS NULL RETURNING *",
+      "UPDATE documents SET version = version + 1, published_version = NULL, updated_at = ? WHERE id = ? AND version = ? AND deleted_at IS NULL RETURNING *",
     ).bind(stamp, id, doc.version).first<DocumentRow>();
     if (!hidden) throw new DocumentError("This document changed since you loaded it", 409);
     return hidden;
+  }
+  let previousPublishedBody: string | null = null;
+  if (published && doc.published_version != null && doc.published_version < doc.version) {
+    const prev = await env.DB.prepare(
+      "SELECT body FROM document_versions WHERE document_id = ? AND version = ?",
+    ).bind(id, doc.published_version).first<{ body: string }>();
+    previousPublishedBody = prev?.body ?? null;
   }
   try {
     const content = published ? await publishNotePhotos(env, postContent(doc.body), () => stillCurrent(env, doc)) : postContent(doc.body);
@@ -306,13 +303,14 @@ export async function setPublished(env: Env, id: string, published: boolean, ver
       write,
       env.DB.prepare(
         `UPDATE documents SET status = ?, visibility = ?, post_id = COALESCE(post_id, last_insert_rowid()),
+         published_version = CASE WHEN ? THEN version + 1 ELSE NULL END,
          updated_at = ?, version = version + 1 WHERE id = ? AND changes() = 1 RETURNING *`,
-      ).bind(published ? "published" : "draft", published ? "public" : "agents", stamp, id),
+      ).bind(published ? "published" : "draft", published ? "public" : "agents", Number(published), stamp, id),
     ]);
     if (!result.results[0]) throw new DocumentError("This document changed since you loaded it", 409);
     return result.results[0];
   } finally {
-    await removeUnusedNotePhotos(env, doc.body);
+    await removeUnusedNotePhotos(env, doc.body, ...(previousPublishedBody ? [previousPublishedBody] : []));
   }
 }
 

@@ -14,6 +14,7 @@ function d1() {
   db.exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
     summary TEXT, content TEXT, tags_json TEXT, published_at TEXT, pinned INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);`);
   db.exec(readFileSync("migrations/0025_documents.sql", "utf8"));
+  db.exec(readFileSync("migrations/0072_document_published_version.sql", "utf8"));
   db.exec(readFileSync("migrations/0035_sections.sql", "utf8"));
   return { d1: DB, db };
 }
@@ -195,7 +196,7 @@ describe("/v1/sections", () => {
     const list = (await (await send("/v1/documents")).json()) as { items: Record<string, unknown>[]; server_time: string };
     expect(Object.keys(list).sort()).toEqual(["items", "next_cursor", "server_time"]);
     expect(Object.keys(list.items[0]).sort()).toEqual(
-      ["created_at", "folder", "id", "kind", "post_id", "slug", "source", "status", "title", "updated_at", "version", "visibility"],
+      ["created_at", "folder", "id", "kind", "post_id", "published_version", "slug", "source", "status", "title", "updated_at", "version", "visibility"],
     );
     expect(list.items[0].folder).toBe("Shelf");
   });

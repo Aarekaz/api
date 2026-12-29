@@ -16,6 +16,7 @@ function d1(): D1Database {
   db.exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
     summary TEXT, content TEXT, tags_json TEXT, published_at TEXT, pinned INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);`);
   db.exec(readFileSync("migrations/0025_documents.sql", "utf8"));
+  db.exec(readFileSync("migrations/0072_document_published_version.sql", "utf8"));
   db.exec(readFileSync("migrations/0026_highlights.sql", "utf8"));
   db.exec(readFileSync("migrations/0036_links_state.sql", "utf8"));
   db.exec(readFileSync("migrations/0038_reading_days.sql", "utf8"));

@@ -362,9 +362,13 @@ export async function writingPassages(db: D1Database, id: string, version: numbe
           WHERE p.id=? AND ref.type='object' AND json_extract(ref.value,'$.link')=h.document_id
             AND (json_extract(ref.value,'$.passage') IS NULL OR json_extract(ref.value,'$.passage')=h.id)
         )
+        AND NOT EXISTS (
+          SELECT 1 FROM documents p, json_each(CASE WHEN json_valid(p.frontmatter_json) THEN p.frontmatter_json END,'$.dismissedSources') dismissed
+          WHERE p.id=? AND dismissed.type='text' AND dismissed.value=h.id
+        )
     ) WHERE n <= 12 ORDER BY created_at DESC, highlight_id LIMIT 240`,
       )
-      .bind(new Date(now).toISOString(), id),
+      .bind(new Date(now).toISOString(), id, id),
     db.prepare(latestVotes),
   ]);
   const draft = page.results[0] as (WritingSample & { version: number }) | undefined;

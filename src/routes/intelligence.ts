@@ -123,7 +123,11 @@ app.get("/writing/:id", async (c) => {
   return ok(c, await writingPassages(c.env.DB, id, version));
 });
 // The question can be sensitive. Keep it out of URLs and intermediary caches.
-const ask = z.object({ q: z.string().trim().min(1).max(512), journal: z.boolean().default(false) }).strict();
+const ask = z.object({
+  q: z.string().trim().min(1).max(512),
+  journal: z.boolean().default(false),
+  tz: z.string().min(1).max(80).optional(),
+}).strict();
 openApiRegistry.registerPath({
   method: "post",
   path: "/v1/intelligence/ask",
@@ -161,12 +165,47 @@ openApiRegistry.registerPath({
           excerpt: z.string(),
         }),
       ),
+      photos: z.array(
+        z.object({
+          id: z.number().int(),
+          title: z.string().nullable(),
+          location: z.string().nullable(),
+          description: z.string().nullable(),
+          shot_at: z.string().nullable(),
+          thumb_url: z.string().nullable(),
+        }),
+      ).optional(),
+      places: z.array(
+        z.object({
+          name: z.string(),
+          city: z.string().nullable(),
+          last_day: z.string().nullable(),
+          visits: z.number().int().nonnegative(),
+        }),
+      ).optional(),
+      days: z.array(
+        z.object({
+          date: z.string(),
+          label: z.string(),
+          items: z.array(
+            z.object({
+              kind: z.string(),
+              id: z.string(),
+              title: z.string(),
+              at: z.string(),
+              ended_at: z.string().nullable(),
+              book_id: z.string().nullable(),
+              link_id: z.string().nullable(),
+            }),
+          ),
+        }),
+      ).optional(),
     }),
   ),
 });
 app.post("/ask", async (c) => {
   c.header("Cache-Control", "private, no-store");
-  const { q, journal } = await body(c, ask);
-  return ok(c, await askSources(c.env, q, journal));
+  const { q, journal, tz } = await body(c, ask);
+  return ok(c, await askSources(c.env, q, journal, tz));
 });
 export default app;

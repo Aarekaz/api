@@ -80,7 +80,7 @@ don't read out or quote private or locked documents unless the owner asks. Leave
 **What is public.** Notes are private: nothing in a note is shown on anuragd.me. Only writing (\`kind\` writing) can go on the site, \
 as a post: POST /v1/documents/{id}/publish with the reviewed version copies it (and public copies of its photos) to /v1/posts. Writing is always created \
 as a draft. Agents never publish: only the owner publishes, after a two-step confirm. Saving a piece that is already published \
-updates the live post at once, so don't edit published writing unless asked. Deleting a published piece is refused: \
+keeps the new revision private until POST /v1/documents/{id}/publish is called again with the reviewed version. Deleting a published piece is refused: \
 unpublish first.`,
 });
 const listedDocument = documentSummarySchema.extend({

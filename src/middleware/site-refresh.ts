@@ -54,7 +54,7 @@ async function postSlug(env: Env, postId: number): Promise<string | null> {
 export async function pagesForResponse(c: Context<{ Bindings: Env }>): Promise<string[]> {
   const method = c.req.method, path = c.req.path.replace(/\/+$/, "");
   const pages = pagesFor(method, path);
-  const isDocument = /^\/v1\/documents\/[^/]+(\/(publish|unpublish))?$/.test(path) && method !== "DELETE";
+  const isDocument = /^\/v1\/documents\/[^/]+\/(publish|unpublish)$/.test(path) && method !== "DELETE";
   if (!isDocument) return pages;
   // A saved document matters only if it is (or just stopped being) a post on the site.
   const doc = (await c.res.clone().json().catch(() => null)) as DocumentLike | null;

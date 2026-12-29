@@ -160,6 +160,17 @@ describe("Source-grounded suggestions", () => {
     run("UPDATE documents SET visibility='locked' WHERE id='a'");
     expect(await items()).toEqual([]);
   });
+  it("excludes dismissedSources from writing suggestions without disturbing writing metrics", async () => {
+    const { run, items, DB } = setup();
+    run(
+      "UPDATE documents SET frontmatter_json=? WHERE id='d'",
+      JSON.stringify({ dismissedSources: ["hb"] }),
+    );
+    expect((await items()).map((i) => i.highlight_id)).toEqual(["ha"]);
+    expect((await privateTerms(DB)).drafts).toEqual([]); // draft body is <40 words, unaffected
+    const outcomes = await writingOutcomes(DB, Date.parse(time) + 10 * 86400000, "direct");
+    expect(outcomes.observed).toBe(0);
+  });
   it("honors corrections across Writing, Today and Discover after the source ID changes", async () => {
     const { run, items, DB } = setup();
     run("UPDATE books SET deleted_at='2026-12-01'");
@@ -224,6 +235,9 @@ describe("Ask source permissions", () => {
       results: [],
       highlights: [],
       links: [],
+      photos: [],
+      places: [],
+      days: [],
     });
   });
 });

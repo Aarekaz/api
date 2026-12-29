@@ -81,4 +81,98 @@ describe("Ask lookup", () => {
       db.close();
     }
   });
+
+  it("answers the lighthouse cross-space recall query and enforces journal/locked/trail exclusions", async () => {
+    const { db, DB } = testD1({ migrations: "all" });
+    try {
+      const run = (sql: string, ...args: unknown[]) => db.prepare(sql).run(...args);
+      const day = "2026-06-14";
+      run(
+        "INSERT INTO photos(title,location,description,url,shot_at,created_at) VALUES(?,?,?,?,?,?)",
+        "Point Bonita Lighthouse", "San Francisco, CA", "Fog rolling under the bridge", "https://media.example/lh.jpg",
+        `${day}T14:00:00-07:00`, "2026-07-01T12:00:00Z",
+      );
+      run(
+        "INSERT INTO photos(title,location,description,url,shot_at,created_at) VALUES(?,?,?,?,?,?)",
+        "Undated lighthouse", "San Francisco, CA", "No shot_at stored", "https://media.example/lh2.jpg",
+        null, "2026-08-01T12:00:00Z",
+      );
+      run(
+        "INSERT INTO books(id,title,format,file_key,file_size,sha256,added_at,updated_at) VALUES('b1','The Foggy Coast','epub','f1',1,'h1',?,?)",
+        `${day}T10:00:00Z`, `${day}T10:00:00Z`,
+      );
+      run(
+        "INSERT INTO book_sessions(id,book_id,started_at,ended_at,created_at) VALUES('s1','b1',?,?,?)",
+        `${day}T18:00:00Z`, `${day}T18:30:00Z`, `${day}T18:30:00Z`,
+      );
+      run(
+        "INSERT INTO documents(id,kind,title,slug,visibility,source,created_at,updated_at) VALUES('pub-link','link','Public Coast','pub-link','private',NULL,?,?)",
+        `${day}T12:00:00Z`, `${day}T12:00:00Z`,
+      );
+      run("INSERT INTO links(document_id,url,excerpt) VALUES('pub-link','https://example.org/coast','Tides')");
+      run(
+        "INSERT INTO documents(id,kind,title,slug,visibility,source,created_at,updated_at) VALUES('lock-link','link','Locked Link','lock-link','locked',NULL,?,?)",
+        `${day}T12:00:00Z`, `${day}T12:00:00Z`,
+      );
+      run("INSERT INTO links(document_id,url,excerpt) VALUES('lock-link','https://example.org/locked','Secret')");
+      run(
+        "INSERT INTO documents(id,kind,title,slug,visibility,source,created_at,updated_at) VALUES('trail-link','link','Trail Copy','trail-link','private','trail:abc',?,?)",
+        `${day}T12:00:00Z`, `${day}T12:00:00Z`,
+      );
+      run("INSERT INTO links(document_id,url,excerpt) VALUES('trail-link','https://example.org/trail','Trial')");
+      run(
+        "INSERT INTO highlights(id,document_id,text,kind,created_at,updated_at) VALUES('h-pub','pub-link','Hearing the coast before seeing it','highlight',?,?)",
+        `${day}T20:00:00Z`, `${day}T20:00:00Z`,
+      );
+      run(
+        "INSERT INTO highlights(id,document_id,text,kind,created_at,updated_at) VALUES('h-lock','lock-link','Secret passage','highlight',?,?)",
+        `${day}T20:05:00Z`, `${day}T20:05:00Z`,
+      );
+      run(
+        "INSERT INTO highlights(id,document_id,text,kind,created_at,updated_at) VALUES('h-trail','trail-link','Unsaved trail passage','highlight',?,?)",
+        `${day}T20:10:00Z`, `${day}T20:10:00Z`,
+      );
+      run(
+        "INSERT INTO documents(id,kind,title,slug,body,frontmatter_json,visibility,created_at,updated_at) VALUES('j1','journal','Journal','j1','Private foghorn reflection',?,'locked',?,?)",
+        JSON.stringify({ happened_at: `${day}T21:00:00Z` }), `${day}T21:00:00Z`, `${day}T21:00:00Z`,
+      );
+      run(
+        "INSERT INTO visits(latitude,longitude,arrived_at,place,city,country,source,source_key,created_at,local_date) VALUES(37.81,-122.53,?,'Point Bonita','San Francisco','US','ios','k1',?,?)",
+        `${day}T21:00:00Z`, `${day}T21:00:00Z`, day,
+      );
+
+      const query = async (q: string, journal: boolean) => {
+        const res = await intelligence.request("/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ q, journal, tz: "America/Los_Angeles" }),
+        }, { DB } as Env);
+        expect(res.status).toBe(200);
+        return await res.json() as {
+          photos: { title: string | null; shot_at: string | null }[];
+          places: { name: string; city: string | null; last_day: string | null; visits: number }[];
+          days: { date: string; label: string; items: { kind: string; id: string }[] }[];
+        };
+      };
+
+      const hidden = await query("What was I reading the day I took that lighthouse photo in San Francisco?", false);
+      expect(hidden.photos.map((p) => p.title)).toContain("Point Bonita Lighthouse");
+      expect(hidden.days.map((d) => d.date)).toEqual([day]); // undated photo must not invent 2026-08-01
+      const hiddenKindsIds = hidden.days[0].items.map((i) => `${i.kind}:${i.id}`);
+      expect(hiddenKindsIds).toContain("book:s1");
+      expect(hiddenKindsIds).toContain("highlight:h-pub");
+      expect(hiddenKindsIds.some((x) => x.startsWith("visit:"))).toBe(true);
+      expect(hiddenKindsIds).not.toContain("journal:j1");
+      expect(hiddenKindsIds).not.toContain("highlight:h-lock");
+      expect(hiddenKindsIds).not.toContain("highlight:h-trail");
+      expect(hidden.places).toEqual([{ name: "Point Bonita", city: "San Francisco", last_day: day, visits: 1 }]);
+
+      const shown = await query("What was I reading the day I took that lighthouse photo in San Francisco?", true);
+      expect(shown.days[0].items.map((i) => `${i.kind}:${i.id}`)).toContain("journal:j1");
+      expect(shown.days[0].items.map((i) => `${i.kind}:${i.id}`)).not.toContain("highlight:h-lock");
+      expect(shown.days[0].items.map((i) => `${i.kind}:${i.id}`)).not.toContain("highlight:h-trail");
+    } finally {
+      db.close();
+    }
+  });
 });

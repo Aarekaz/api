@@ -67,12 +67,12 @@ describe("site refresh", () => {
     expect(calls).toEqual([]);
   });
 
-  it("refreshes a live post's own page when it's saved, and nothing for private notes", async () => {
+  it("does not refresh on PUT save of published writing, and nothing for private notes or drafts", async () => {
     const calls = stubFetch();
     await app().request("/v1/documents/a?kind=writing&status=published", { method: "PUT" }, env("secret"));
     await app().request("/v1/documents/b?kind=note&status=private", { method: "PUT" }, env("secret"));
     await app().request("/v1/documents/c?kind=writing&status=draft", { method: "PUT" }, env("secret"));
-    expect(calls.map((c) => c.paths)).toEqual([["/blog/tembo", "/blog/tembo.md"]]);
+    expect(calls).toEqual([]);
   });
 
   it("refreshes the blog list and home on publish", async () => {

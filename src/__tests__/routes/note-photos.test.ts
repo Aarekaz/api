@@ -15,6 +15,7 @@ function d1(): D1Database {
   db.exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
     summary TEXT, content TEXT, tags_json TEXT, published_at TEXT, pinned INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);`);
   db.exec(readFileSync("migrations/0025_documents.sql", "utf8"));
+  db.exec(readFileSync("migrations/0072_document_published_version.sql", "utf8"));
   return DB;
 }
 
@@ -152,10 +153,13 @@ describe("note photos", () => {
     // The note keeps its private address; the site's copy is the post's alone.
     expect(published.body).toContain(photo.url);
 
-    // Saving the live piece again reuses the copy.
-    await send(`/v1/documents/${created.id}`, "PUT", {
+    // Saving the live piece keeps changes private until published again; publishing reuses the copy.
+    const edited = await (await send(`/v1/documents/${created.id}`, "PUT", {
       kind: "writing", title: "Chairs", body: `# Chairs\n\nStill the oak one.\n\n![](${photo.url})\n`, version: published.version,
-    });
+    })).json() as { version: number };
+    const stillOld = await env.DB.prepare("SELECT content FROM posts WHERE id = ?").bind(published.post_id).first<{ content: string }>();
+    expect(stillOld?.content).toBe(`The oak one.\n\n![The oak one](https://media.example.test/${publicKey})\n\n![old](https://media.example.test/blog/old.jpg)\n`);
+    await send(`/v1/documents/${created.id}/publish`, "POST", { version: edited.version });
     const again = await env.DB.prepare("SELECT content FROM posts WHERE id = ?").bind(published.post_id).first<{ content: string }>();
     expect(again?.content).toBe(`Still the oak one.\n\n![](https://media.example.test/${publicKey})\n`);
     expect(pub.objects.size).toBe(1);
@@ -194,24 +198,25 @@ describe("writing revisions and their public files", () => {
     if (action === "save") expect((await send(path + "/publish", "POST", { version: doc.version })).status).toBe(409);
   });
 
-  it.each(["unpublish", "save"])("a later %s wins even if the first save is copying a photo", async (action) => {
+  it.each(["unpublish", "save"])("a later %s wins even if publishing an update is copying a photo", async (action) => {
     const { send, upload, pub, priv, env } = setup();
     const photo = await (await upload(JPEG)).json() as Uploaded;
     const created = await (await send("/v1/documents", "POST", { kind: "writing", title: "Live", body: "Before" })).json() as { id: string };
     const path = `/v1/documents/${created.id}`;
     const live = await (await send(path + "/publish", "POST", { version: 1 })).json() as { version: number; post_id: number };
     expect((await send(path, "DELETE")).status).toBe(409);
+    const draftUpdate = await (await send(path, "PUT", { version: live.version, body: `Older\n\n![](${photo.url})` })).json() as { version: number };
     const put = pub.bucket.put.bind(pub.bucket);
     pub.bucket.put = (async (key: string, data: ArrayBuffer) => {
-      const result = action === "save" ? await send(path, "PUT", { version: live.version + 1, body: "Newer" })
+      const result = action === "save" ? await send(path, "PUT", { version: draftUpdate.version, body: "Newer" })
         : await send(path + "/unpublish", "POST");
       expect(result.status).toBe(200);
       return put(key, data);
     }) as R2Bucket["put"];
-    expect((await send(path, "PUT", { version: live.version, body: `Older\n\n![](${photo.url})` })).status).toBe(200);
+    expect((await send(path + "/publish", "POST", { version: draftUpdate.version })).status).toBe(409);
     const post = await env.DB.prepare("SELECT content, published_at FROM posts WHERE id = ?").bind(live.post_id)
       .first<{ content: string; published_at: string | null }>();
-    if (action === "save") expect(post?.content).toBe("Newer");
+    if (action === "save") expect(post?.content).toBe("Before");
     else expect(post?.published_at).toBeNull();
     expect(pub.objects.size).toBe(0);
     expect(priv.objects.has(photo.ref)).toBe(true);

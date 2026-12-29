@@ -23,6 +23,7 @@ function d1(): D1Database {
   db.exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
     summary TEXT, content TEXT, tags_json TEXT, published_at TEXT, pinned INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);`);
   db.exec(readFileSync("migrations/0025_documents.sql", "utf8"));
+  db.exec(readFileSync("migrations/0072_document_published_version.sql", "utf8"));
   db.exec(readFileSync("migrations/0026_highlights.sql", "utf8"));
   db.exec(readFileSync("migrations/0027_visits.sql", "utf8"));
   db.exec(readFileSync("migrations/0028_place_names.sql", "utf8"));
@@ -161,6 +162,27 @@ describe("documents routes", () => {
     const kept = await env.DB.prepare("SELECT published_at FROM posts WHERE id = ?").bind(published.post_id).first<{ published_at: string }>();
     expect(kept?.published_at).toBe(first?.published_at);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM posts").first()).toEqual({ n: 1 });
+  });
+
+  it("keeps edits to a published piece private until published again", async () => {
+    const env = { DB: d1() } as Env;
+    const root = app();
+    const doc = await (await root.request("/v1/documents", json({ kind: "writing", title: "Draft One", body: "# Draft One\n\nOriginal live text.\n" }), env)).json() as { id: string };
+    const pub1 = await (await root.request(`/v1/documents/${doc.id}/publish`, json({ version: 1 }), env)).json() as { post_id: number; version: number; published_version: number };
+    expect(pub1.published_version).toBe(pub1.version);
+    const firstPost = await env.DB.prepare("SELECT content, published_at FROM posts WHERE id = ?").bind(pub1.post_id).first<{ content: string; published_at: string }>();
+
+    const edited = await (await root.request(`/v1/documents/${doc.id}`, { ...json({ body: "# Draft One\n\nPrivate revision.\n", version: pub1.version }), method: "PUT" }, env)).json() as { version: number; published_version: number };
+    expect(edited.version).toBe(pub1.version + 1);
+    expect(edited.published_version).toBe(pub1.version);
+    const stillLive = await env.DB.prepare("SELECT content, published_at FROM posts WHERE id = ?").bind(pub1.post_id).first<{ content: string; published_at: string }>();
+    expect(stillLive).toEqual(firstPost);
+
+    const pub2 = await (await root.request(`/v1/documents/${doc.id}/publish`, json({ version: edited.version }), env)).json() as { version: number; published_version: number };
+    expect(pub2.published_version).toBe(pub2.version);
+    const updatedPost = await env.DB.prepare("SELECT content, published_at FROM posts WHERE id = ?").bind(pub1.post_id).first<{ content: string; published_at: string }>();
+    expect(updatedPost?.content).toBe("Private revision.\n");
+    expect(updatedPost?.published_at).toBe(firstPost?.published_at);
   });
 
   it("returns one note after a lost receipt, but keeps intentional repeated captures", async () => {

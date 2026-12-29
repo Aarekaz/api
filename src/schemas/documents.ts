@@ -23,6 +23,7 @@ export const documentSummarySchema = z.object({
   created_at: z.string(),
   updated_at: z.string(),
   version: z.number().int(),
+  published_version: z.number().int().nullable().optional(),
 });
 
 /** present(row): a document with its body and frontmatter. */
