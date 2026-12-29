@@ -76,6 +76,7 @@ export const linkSchema = z.object({
   updated_at: z.string(),
   version: z.number().int(),
   state: z.enum(["inbox", "archived"]),
+  trail_only: z.boolean().optional().openapi({ description: "Unsaved Discover copy, absent from the Inbox." }),
   archived_at: z.string().nullable(),
   kind: z.enum(["article", "video", "pdf", "post"]),
   progress: z.number().min(0).max(1),

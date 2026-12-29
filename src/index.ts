@@ -7,6 +7,9 @@ import { bodyEtag } from "./middleware/body-etag";
 import { getOpenApiDocument } from "./schemas/openapi";
 import { getSwaggerUiHtml } from "./utils/swagger";
 import { handleScheduled } from "./scheduled";
+import { reportAniListError, syncAniList } from "./services/anilist";
+import aniListRoute from "./routes/anilist";
+import { runArticleChecks } from "./services/links/checks";
 import { syncMusicPlays } from "./services/spotify/history";
 import { handleWhoopQueue } from "./services/whoop/sync";
 import type { WhoopQueueMessage } from "./types/whoop";
@@ -55,6 +58,13 @@ import journalRoute from "./routes/journal";
 import highlightsRoute from "./routes/highlights";
 import booksRoute from "./routes/books";
 import visitsRoute from "./routes/visits";
+import historyRoute from "./routes/history";
+import practiceRoute from "./routes/practice";
+import intelligenceRoute from "./routes/intelligence";
+import { refreshInvitations } from "./services/brief-language";
+import discoverRoute from "./routes/discover";
+import { refreshDiscover } from "./services/discover/sources";
+import continuityRoute from "./routes/continuity";
 import trainingRoute from "./routes/training";
 import recipesRoute from "./routes/recipes";
 import sectionsRoute from "./routes/sections";
@@ -178,6 +188,7 @@ app.route("/v1/projects", projectsRoute);
 app.route("/v1/posts", postsRoute);
 app.route("/v1/uses", usesRoute);
 app.route("/v1/shelf", shelfRoute);
+app.route("/v1/anilist", aniListRoute);
 app.route("/v1/media", mediaRoute);
 app.route("/v1/watch", watchRoute);
 app.route("/v1/experience", experienceRoute);
@@ -210,6 +221,11 @@ app.route("/v1/journal", journalRoute);
 app.route("/v1/highlights", highlightsRoute);
 app.route("/v1/books", booksRoute);
 app.route("/v1/visits", visitsRoute);
+app.route("/v1/history", historyRoute);
+app.route("/v1/practice", practiceRoute);
+app.route("/v1/intelligence", intelligenceRoute);
+app.route("/v1/discover", discoverRoute);
+app.route("/v1/continuity", continuityRoute);
 app.route("/v1/training", trainingRoute);
 app.route("/v1/recipes", recipesRoute);
 app.route("/v1/sections", sectionsRoute);
@@ -226,7 +242,13 @@ export default {
     return app.fetch(request, env, ctx);
   },
   async scheduled(event: ScheduledEvent, env: Env): Promise<void> {
-    await handleScheduled(event, env);
+    await Promise.all([
+      handleScheduled(event, env),
+      refreshInvitations(env, event.scheduledTime).catch(() => console.error("Practice language unavailable")),
+      refreshDiscover(env, event.scheduledTime).catch(() => console.error("Publisher refresh failed")),
+      syncAniList(env, event.scheduledTime).catch(reportAniListError),
+      runArticleChecks(env, new Date(event.scheduledTime)).catch(() => console.error("Reader scheduler failed")),
+    ]);
     await maybeRunVaultBackup(env, new Date(event.scheduledTime));
     // Outside handleScheduled's jobs on purpose: those are listed in /v1/status.
     if (isOAuthSweepTick(new Date(event.scheduledTime))) {

@@ -2,6 +2,10 @@ import type { Env } from "../../types/env";
 import { DocumentError, type DocumentRow } from "../documents";
 import { linkKind } from "./urls";
 
+// A private Reader copy is addressable for progress and highlights. It only
+// joins the user's collection when saved (receipt removed) or finished.
+export const IN_READING_LIST = "(d.source IS NULL OR d.source NOT GLOB 'trail:*' OR l.read_at IS NOT NULL)";
+
 // A saved link's row (documents + links + link_reading), how replies show it, and the reads.
 
 export interface LinkRow extends DocumentRow {
@@ -30,6 +34,7 @@ export function presentLink(row: LinkRow, includeBody = false) {
     updated_at: row.updated_at, version: row.version,
     // Added with link_reading (0036). Archived is read_at, under its plan name.
     state: row.read_at ? "archived" as const : "inbox" as const, archived_at: row.read_at,
+    ...(!row.read_at && row.source?.startsWith("trail:") ? { trail_only: true } : {}),
     kind: linkKind(row.url, row.fetch_error),
     progress: row.progress ?? 0, progress_anchor: row.progress_anchor ?? null,
     progress_updated_at: row.progress_updated_at ?? null, progress_device: row.progress_device ?? null,
@@ -93,7 +98,7 @@ export async function listLinks(env: Env, state: LinkListState = "all", limit = 
   const afterFilter = after ? " AND (d.created_at < ? OR (d.created_at = ? AND d.id < ?))" : "";
   if (after) binds.push(after[0], after[0], after[1]);
   const { results } = await withPublic(LIST_SELECT, (select) => env.DB.prepare(
-    `${select} WHERE d.deleted_at IS NULL${filter}${tagFilter}${afterFilter} ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
+    `${select} WHERE d.deleted_at IS NULL AND ${IN_READING_LIST}${filter}${tagFilter}${afterFilter} ORDER BY d.created_at DESC, d.id DESC LIMIT ?`,
   ).bind(...binds, Math.min(Math.max(limit, 1), 2000) + 1).all<LinkRow>());
   return results;
 }
@@ -104,7 +109,7 @@ export async function linkTags(env: Env): Promise<Array<{ tag: string; count: nu
     `SELECT t.value AS tag, COUNT(*) AS count, SUM(CASE WHEN l.read_at IS NULL THEN 1 ELSE 0 END) AS inbox
      FROM links l JOIN documents d ON d.id = l.document_id,
        json_each(COALESCE(json_extract(d.frontmatter_json, '$.tags'), '[]')) t
-     WHERE d.deleted_at IS NULL AND d.kind = 'link' AND t.type = 'text'
+     WHERE d.deleted_at IS NULL AND ${IN_READING_LIST} AND d.kind = 'link' AND t.type = 'text'
      GROUP BY t.value ORDER BY count DESC, tag ASC`,
   ).all<{ tag: string; count: number; inbox: number }>();
   return results.map((r) => ({ tag: r.tag, count: Number(r.count), inbox: Number(r.inbox) }));

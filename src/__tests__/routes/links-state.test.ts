@@ -258,6 +258,33 @@ describe("links: notes and tags", () => {
 describe("links: refetching never loses text", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("restores a missing equation by refetching an X article without replacing its reading state or highlights", async () => {
+    const intro = { type: "unstyled", text: "A formula:" };
+    const paragraph = { type: "unstyled", text: "A passage worth keeping. " + "Some context. ".repeat(50) };
+    const equation = { type: "atomic", text: "Y = F(K, L)", entityRanges: [{ key: 0, offset: 0, length: 11 }] };
+    let blocks = [intro, paragraph];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "https://api.fxtwitter.com/status/42") return Response.json({ tweet: { article: {
+        title: "Production", content: { blocks, entityMap: [{ key: "0", value: { type: "LATEX", data: {} } }] },
+      } } });
+      return new Response("<html><body>Short preview</body></html>", { headers: { "content-type": "text/html" } });
+    }));
+    const { send, save } = setup();
+    const link = await save("https://x.com/writer/status/42");
+    await send(`/v1/links/${link.id}`, "PATCH", { note: "My note", tags: ["work"] });
+    await send(`/v1/links/${link.id}/progress`, "PUT", { progress: 0.42, updated_at: "2026-11-20T10:00:00.000Z" });
+    const mark = { document_id: link.id, text: "A passage worth keeping.", note: "My thought" };
+    const { id } = await (await send("/v1/highlights", "POST", mark)).json() as { id: string };
+    blocks = [intro, equation, paragraph];
+    const after = await (await send(`/v1/links/${link.id}/refetch`, "POST")).json();
+    expect(after).toMatchObject({
+      id: link.id, title: "Production", note: "My note", tags: ["work"], progress: 0.42,
+      body: "A formula:\n\n```math\nY = F(K, L)\n```\n\n" + paragraph.text.trim(),
+      excerpt: expect.stringMatching(/^A formula:\s+Y = F\(K, L\)\s+A passage/),
+    });
+    expect(await (await send(`/v1/highlights?document_id=${link.id}`)).json()).toMatchObject({ items: [{ ...mark, id }] });
+  });
+
   it("keeps the article when the site serves a stripped page", async () => {
     const long = Array.from({ length: 30 }, (_, i) => `<p>Paragraph ${i} of a long article that is well worth keeping around for later reading.</p>`).join("");
     vi.stubGlobal("fetch", vi.fn(async () => new Response(`<html><head><meta property="og:title" content="The Long One"></head><body><article>${long}</article></body></html>`,

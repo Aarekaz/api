@@ -26,14 +26,16 @@ export function pagesFor(method: string, path: string): string[] {
   const under = (prefix: string) => p === prefix || p.startsWith(prefix + "/");
   if (under("/v1/profile") || under("/v1/site/profile")) return ["/", "/resume"];
   if (under("/v1/now")) return ["/now"];
-  if (under("/v1/projects")) return ["/", "/projects"];
+  if (under("/v1/projects")) return ["/", "/projects", "/now"];
   if (under("/v1/posts")) return ["/", "/blog"];
   if (under("/v1/shelf") || under("/v1/site/shelf-sections") || under("/v1/settings")) return SHELF;
-  if (under("/v1/photos")) return ["/photography"];
+  if (under("/v1/photos")) return ["/photography", "/uses"];
   // A viewing logged or a title added: the shelf's films and shows (GET /v1/site/watch/... too).
   if (under("/v1/watch") && !under("/v1/watch/picks")) return ["/shelf", "/shelf/movies", "/shelf/shows"];
-  // A link or a passage put on (or taken off) the site, or its caption: the reading log on /shelf/links.
-  if (method === "PATCH" && /^\/v1\/(links|highlights)\/[^/]+$/.test(p)) return ["/shelf/links"];
+  if (/^\/v1\/links\/[^/]+$/.test(p)) return ["/shelf", "/shelf/links"];
+  if (under("/v1/highlights") || /^\/v1\/books\/[^/]+$/.test(p) && (method === "PATCH" || method === "DELETE")) {
+    return ["/shelf", "/shelf/links", "/shelf/margins", "/shelf/books"];
+  }
   if (under("/v1/uses")) return ["/uses"];
   if (under("/v1/experience") || under("/v1/education") || under("/v1/skills")) return ["/resume"];
   // Publishing or unpublishing writing changes the blog list and home.

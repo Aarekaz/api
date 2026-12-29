@@ -105,7 +105,9 @@ Private by default. A link the owner publishes (\`published: true\`, PATCH /v1/l
 **Saving a link.** POST /v1/links { url }. There is one link per URL: saving it again returns the one already saved \
 (and brings it back if it was deleted), so you don't need to look it up first. The article is read after the reply: \
 \`fetched_at\` is null until then; GET /v1/links/{id} has the \`body\` once it is in. \
-If \`fetch_error\` says the site turned the server away, fetch the page yourself and POST its HTML to /v1/links/{id}/page \
+For new articles and X posts the server checks the saved copy and retries in the background. \
+\`Reader recovery pending\` is temporary. \`This copy may be incomplete\` means the automatic checks could not verify the full text. \
+Keep displaying any existing body. A device can send a rendered article to POST /v1/links/{id}/page \
 as { html, url }. POST /v1/capture with only a URL saves it here too.
 
 **Sorting.** PATCH /v1/links/{id} sets \`starred\`, \`tags\` (the whole list), \`title\`, \`note\` or \`state\` (and, for the owner only, \`published\` and \`public_caption\`). \
@@ -306,7 +308,8 @@ app.patch("/:id", async (c) => {
   if (input.starred !== undefined || input.tags !== undefined || input.title !== undefined) {
     await updateLink(c.env, id, { starred: input.starred, tags: input.tags, title: input.title });
   }
-  if (input.state && (input.state === "archived") !== (current.read_at !== null)) {
+  if (input.state && ((input.state === "archived") !== (current.read_at !== null)
+    || (input.state === "inbox" && current.source?.startsWith("trail:")))) {
     await markRead(c.env, id, input.state === "archived");
   }
   if (input.note !== undefined) await setLinkNote(c.env, id, input.note);

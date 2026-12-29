@@ -64,7 +64,7 @@ const UpdateHighlight = z.object({
   locator: LocatorField,
   kind: KindField,
   published: z.boolean().optional().openapi({
-    description: "true puts this passage on anuragd.me, under its link, once the link itself is published. Private (false) by default. "
+    description: "true puts this passage on anuragd.me under its published link or book. Books need a published shelf_item_id first. Private by default. "
       + "Only the owner sends true, after a two-step confirm; agents never do. Never the note. Bookmarks and note-only marks can't be published",
   }),
 });
@@ -85,7 +85,7 @@ const highlightSchema = z.object({
   kind: z.union([documentKindSchema, z.literal("book")]).optional().openapi({ description: "The kind of document it is in; book for a book" }),
   locator: z.object({}).passthrough().nullable().optional().openapi({ description: "Where it is in a book, as the app wrote it; null for an article's" }),
   highlight_kind: z.enum(["highlight", "note", "bookmark"]).optional().openapi({ description: "The mark's own kind (sent as kind)" }),
-  published: z.boolean().optional().openapi({ description: "On anuragd.me (GET /v1/site/highlights) when its link is published too" }),
+  published: z.boolean().optional().openapi({ description: "Visible through /v1/site/highlights or /v1/site/book-highlights only while its parent is published too" }),
   url: z.string().nullable().optional().openapi({ description: "Set when the document is a saved link" }),
   site: z.string().nullable().optional(),
 });

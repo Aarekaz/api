@@ -1,0 +1,37 @@
+import type { Env } from "../../types/env";
+import { type ImportJob, laterAt, WEEK } from "./archive";
+import { fetchArticle } from "./fetch";
+
+// Make progress even if a save was interrupted after replying. Process jobs
+// sequentially to bound memory on large pages, and never crawl the back catalog.
+export async function runArticleChecks(env: Env, now: Date) {
+  if (!env.R2_PRIVATE) return;
+  const { results } = await env.DB.prepare(`SELECT * FROM article_imports WHERE next_at <= ?
+    ORDER BY next_at, document_id LIMIT 4`).bind(now.toISOString()).all<ImportJob>();
+  for (const job of results) {
+    try {
+      // Two scheduler invocations may overlap. Lease just this job. A crash
+      // leaves it eligible again without another user action.
+      const next = laterAt(now, job.state === "pending" ? 5 : WEEK);
+      const claimed = await env.DB.prepare(`UPDATE article_imports SET next_at = ?
+        WHERE document_id = ? AND next_at = ? AND state = ? AND source_key IS ?`)
+        .bind(next, job.document_id, job.next_at, job.state, job.source_key).run();
+      if (!claimed.meta.changes) continue;
+      const live = await env.DB.prepare("SELECT 1 FROM documents WHERE id = ? AND deleted_at IS NULL")
+        .bind(job.document_id).first();
+      if (!live) {
+        const keys = Array.from(new Set([job.original_key, job.source_key]))
+          .filter((k): k is string => !!k?.startsWith(`reader/${job.document_id}/`));
+        if (keys.length) await env.R2_PRIVATE.delete(keys);
+        await env.DB.prepare("DELETE FROM article_imports WHERE document_id = ? AND next_at = ?")
+          .bind(job.document_id, next).run();
+        continue;
+      }
+      if (job.state !== "pending" && !job.source_key) continue;
+      await fetchArticle(env, job.document_id, now, undefined, job);
+    } catch {
+      // Isolate an individual source from other imports and unrelated cron work.
+      console.error("Reader background check failed");
+    }
+  }
+}

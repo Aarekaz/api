@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import type { Env } from "../types/env";
 import { fail } from "../lib/http";
+import { publicBookPassages } from "../services/public-book-passages";
 import { apiTags, authSecurity, okResponses, openApiRegistry } from "../schemas/openapi";
 
 /**
@@ -30,12 +31,16 @@ const PARTS: Record<FeaturedKind, string> = {
     FROM links l JOIN documents d ON d.id = l.document_id
     LEFT JOIN featured f ON f.kind = 'link' AND f.ref = d.id
     WHERE l.published = 1 AND d.deleted_at IS NULL AND d.kind = 'link'`,
-  passage: `SELECT 'passage' AS kind, h.id AS id, 'passage' AS type, trim(h.text) AS title, d.title AS subtitle, NULL AS image_url,
+  passage: `SELECT * FROM (SELECT 'passage' AS kind, h.id AS id, 'passage' AS type, trim(h.text) AS title, d.title AS subtitle, NULL AS image_url,
       f.featured_at AS featured_at, h.created_at AS added_at
     FROM highlights h JOIN links l ON l.document_id = h.document_id JOIN documents d ON d.id = h.document_id
     LEFT JOIN featured f ON f.kind = 'passage' AND f.ref = h.id
     WHERE h.published = 1 AND h.deleted_at IS NULL AND COALESCE(h.kind, 'highlight') = 'highlight' AND trim(h.text) <> ''
-      AND l.published = 1 AND d.deleted_at IS NULL AND d.kind = 'link'`,
+      AND l.published = 1 AND d.deleted_at IS NULL AND d.kind = 'link'
+    UNION ALL
+    SELECT 'passage', h.id, 'passage', trim(h.text), s.title, NULL,
+      (SELECT featured_at FROM featured WHERE kind = 'passage' AND ref = h.id), h.created_at
+    ${publicBookPassages})`,
   shelf: `SELECT 'shelf' AS kind, CAST(s.id AS TEXT) AS id, s.type AS type, COALESCE(s.title, s.quote) AS title,
       COALESCE(s.author, s.source) AS subtitle, COALESCE(s.cover_override_url, s.image_url) AS image_url,
       f.featured_at AS featured_at, COALESCE(s.created_at, s.date_added) AS added_at

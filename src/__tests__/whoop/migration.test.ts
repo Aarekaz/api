@@ -184,7 +184,8 @@ describe("WHOOP fresh D1 migration", () => {
   const wrangler = async (...args: string[]) => execFileAsync(
     process.execPath,
     ["node_modules/wrangler/bin/wrangler.js", ...args],
-    { cwd: process.cwd(), env: wranglerEnvironment },
+    // Wrangler prints the full migration table after each file. At 71 files this exceeds 1 MiB.
+    { cwd: process.cwd(), env: wranglerEnvironment, maxBuffer: 4 * 1024 * 1024 },
   );
 
   it("applies every migration from empty state and creates the final WHOOP schema", async () => {

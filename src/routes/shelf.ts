@@ -1,10 +1,12 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Env } from "../types/env";
 import type { JsonRecord } from "../types/common";
 import { nowIso } from "../utils/date";
 import { parseJson, mapJsonField } from "../utils/json";
 import { readBody, idParam, badId, notFound } from "../lib/site-http";
+import { later } from "../lib/http";
+import { fillBookCatalog } from "../services/book-catalog";
 import { normalizeShelfItem } from "../utils/normalizers";
 import {
   describedFields,
@@ -70,6 +72,16 @@ const shelfPatchObject = shelfItemBaseSchema
 const shelfPatchSchema = shelfPatchObject.refine((data) => Object.keys(data).length > 0, {
     message: "At least one field must be provided",
   });
+
+// Resolve after the save, including when the author arrives on a later edit.
+function lookupBook(c: Context<{ Bindings: Env }>, id: number, data: z.infer<typeof shelfPatchObject>) {
+  if (data.type !== undefined && data.type !== "book") return;
+  if (!data.title && !data.author && !data.type) return;
+  if (data.goodreads_id || data.isbn || data.apple_books_id) return;
+  later(c)?.(fillBookCatalog(c.env.DB, id).catch(() => {
+    console.warn(JSON.stringify({ event: "book_catalog_unavailable", id }));
+  }));
+}
 
 // Request-only schemas (no response extends them), so their notes sit on the fields.
 const shelfEnrichSchema = z.object({
@@ -551,6 +563,7 @@ app.post("/", async (c) => {
 
   // The new id lets the apps log the item straight away ("finished it today").
   const newId = (insert as { meta?: { last_row_id?: number } })?.meta?.last_row_id;
+  if (newId) lookupBook(c, newId, validation.data);
   return c.json({ ok: true, ...(newId ? { id: newId } : {}), created_at: createdAt }, 201);
 });
 
@@ -600,6 +613,7 @@ app.put("/:id", async (c) => {
     return notFound(c, "Shelf item");
   }
 
+  lookupBook(c, id, validation.data);
   return c.json({ ok: true, updated_at: updatedAt });
 });
 
@@ -682,6 +696,7 @@ app.patch("/:id", async (c) => {
     return notFound(c, "Shelf item");
   }
 
+  lookupBook(c, id, validation.data);
   return c.json({ ok: true, updated_at: updatedAt });
 });
 

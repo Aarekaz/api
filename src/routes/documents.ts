@@ -149,7 +149,9 @@ openApiRegistry.registerPath({
   tags: [TAG],
   summary: "Create document",
   security: authSecurity,
-  request: { body: openApiJsonRequestBody(documentInputSchema.omit({ version: true })) },
+  request: { body: openApiJsonRequestBody(documentInputSchema.omit({ version: true }).extend({
+    practice_start: z.boolean().optional().openapi({ description: "Start or resume an empty private draft for the current Practice passage." }),
+  })) },
   responses: structuredCreatedResponses(documentSchema),
 });
 
@@ -269,6 +271,9 @@ openApiRegistry.registerPath({
   description: "Send text, photos or both. photos are refs from POST /v1/documents/photos; with photos it is always a note.",
   security: authSecurity,
   request: { body: openApiJsonRequestBody(z.object({
+    capture_id: z.string().uuid().optional().openapi({
+      description: "One UUID per intentional Inbox capture. Retry with the same UUID to get the original note.",
+    }),
     text: z.string().max(20000).optional().openapi({
       description: "The words. The first line becomes the note's title. Only a URL: saved to Read later instead. Needed unless photos are sent",
     }),
@@ -372,6 +377,7 @@ searchRoute.get("/", async (c) => {
 });
 
 const CaptureBody = z.object({
+  capture_id: z.string().uuid().optional(),
   text: z.string().transform((t) => t.trim()).pipe(z.string().max(20000)).optional(),
   photos: z.array(z.string()).max(20).optional(),
 });
@@ -390,6 +396,7 @@ export const captureRoute = appErrors(new Hono<{ Bindings: Env }>(), "Documents 
 captureRoute.post("/", async (c) => {
   const parsed = await parseJsonAs(c.req.raw, CaptureBody);
   if (!parsed.success) return failWithMessage(c, 400, "text is required (up to 20000 characters)");
+  const captureID = parsed.data.capture_id;
   const text = parsed.data.text ?? "";
   const refs = (parsed.data.photos ?? []).map(notePhotoRef);
   if (!text && refs.length === 0) return failWithMessage(c, 400, "text is required (up to 20000 characters)");
@@ -400,13 +407,13 @@ captureRoute.post("/", async (c) => {
       if (!(await c.env.R2_PRIVATE.head(ref!))) return failWithMessage(c, 400, `No such photo: ${ref}`);
     }
     const urls = refs.map((ref) => notePhotoUrl(apiBase(c), ref!));
-    const note = await captureToInbox(c.env, text, new Date(), { photos: urls, textIsLink: isSingleUrl(text) });
+    const note = await captureToInbox(c.env, text, new Date(), { photos: urls, textIsLink: isSingleUrl(text), captureID });
     return c.json({ ok: true, document: present(note, false) }, 201);
   }
   // A bare URL is something to read later, not a line in the inbox.
   // Either way something new is made (as POST /v1/links and POST /v1/documents answer): 201.
   if (isSingleUrl(text)) return c.json({ ok: true, link: presentLink(await saveLink(c.env, text, new Date(), later(c))) }, 201);
-  const note = await captureToInbox(c.env, text);
+  const note = await captureToInbox(c.env, text, new Date(), { captureID });
   return c.json({ ok: true, document: present(note, false) }, 201);
 });
 

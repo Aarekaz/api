@@ -142,8 +142,11 @@ export async function markRead(env: Env, id: string, read: boolean, now = new Da
   await env.DB.batch([
     // Archiving twice keeps the first time you finished it.
     env.DB.prepare("UPDATE links SET read_at = CASE WHEN ? THEN COALESCE(read_at, ?) ELSE NULL END WHERE document_id = ?").bind(read ? 1 : 0, stamp, id),
-    // Bump updated_at so the apps' incremental sync sees the change.
-    env.DB.prepare("UPDATE documents SET updated_at = ? WHERE id = ?").bind(stamp, id),
+    // Manual unarchive means move to Inbox. Discover's dedicated undo keeps
+    // the receipt instead, so it can never silently save an opened story.
+    env.DB.prepare(`UPDATE documents SET updated_at = ?,
+      source = CASE WHEN ? AND source GLOB 'trail:*' THEN NULL ELSE source END WHERE id = ?`)
+      .bind(stamp, read ? 0 : 1, id),
   ]);
   return getLink(env, id);
 }

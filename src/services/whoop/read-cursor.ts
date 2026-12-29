@@ -93,7 +93,7 @@ const isCanonicalTimestamp = (value: unknown): value is string => {
 
 const validId = (resource: WhoopCursorResource, value: unknown): value is string => {
   if (typeof value !== "string" || value.length > 64) return false;
-  if (resource === "cycles") return /^(?:[1-9][0-9]*)$/.test(value);
+  if (resource === "cycles") return /^-?[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value));
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 };
 

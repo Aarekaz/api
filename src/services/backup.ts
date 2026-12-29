@@ -50,6 +50,7 @@ export async function pendingDocuments(env: Env, cursor: string | null, limit: n
   const { results } = await env.DB.prepare(
     `SELECT * FROM documents
       WHERE (updated_at > ? OR (updated_at = ? AND id > ?)) AND deleted_at IS NULL
+        AND (source IS NULL OR source NOT GLOB 'trail:*')
       ORDER BY updated_at ASC, id ASC LIMIT ?`,
   ).bind(since, since, afterId, limit).all<DocumentRow>();
   return results;

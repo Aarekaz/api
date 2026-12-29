@@ -1,3 +1,4 @@
+import { encodeWhoopReadCursor, decodeWhoopReadCursor } from "../../services/whoop/read-cursor";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WhoopClient,
@@ -255,13 +256,37 @@ describe("WHOOP v2 client", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("keeps signed cycle IDs through lists, detail queries and pagination", async () => {
+    const id = -2147483600;
+    const cycle = { ...CYCLE, id };
+    const recovery = { ...RECOVERY, cycle_id: id };
+    const sleep = { ...SLEEP, cycle_id: id };
+    const mock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ records: [cycle] }))
+      .mockResolvedValueOnce(jsonResponse({ records: [recovery] }))
+      .mockResolvedValueOnce(jsonResponse({ records: [sleep] }))
+      .mockResolvedValueOnce(jsonResponse(cycle))
+      .mockResolvedValueOnce(jsonResponse(recovery));
+    const client = new WhoopClient(ENV, "access");
+    expect((await client.getCollection("cycle", {})).records[0].id).toBe(id);
+    expect((await client.getCollection("recovery", {})).records[0].cycle_id).toBe(id);
+    expect((await client.getCollection("sleep", {})).records[0].cycle_id).toBe(id);
+    await client.getCycle(id);
+    await client.getRecovery(id);
+    expect(mock.mock.calls.at(-1)?.[0]).toContain("/cycle/-2147483600/recovery");
+    const anchor = { id: String(id), sortAt: "2026-12-15T00:00:00.000Z" };
+    const secret = btoa("a".repeat(32));
+    const cursor = await encodeWhoopReadCursor(secret, "cycles", null, null, anchor);
+    expect(await decodeWhoopReadCursor(cursor, secret, "cycles", null, null)).toEqual(anchor);
+  });
+
   it("rejects invalid provider IDs before constructing user-data paths", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch");
     const client = new WhoopClient(ENV, "access");
 
-    await expect(client.getCycle(0)).rejects.toThrow("WHOOP cycle ID must be a positive integer");
-    await expect(client.getCycle(1.5)).rejects.toThrow("WHOOP cycle ID must be a positive integer");
-    await expect(client.getRecovery(-1)).rejects.toThrow("WHOOP cycle ID must be a positive integer");
+    await expect(client.getCycle(0)).rejects.toThrow("WHOOP cycle ID must be a nonzero safe integer");
+    await expect(client.getCycle(1.5)).rejects.toThrow("WHOOP cycle ID must be a nonzero safe integer");
+    await expect(client.getRecovery(Number.MAX_SAFE_INTEGER + 1)).rejects.toThrow("WHOOP cycle ID must be a nonzero safe integer");
     await expect(client.getSleep("not-a-uuid")).rejects.toThrow("WHOOP activity ID must be a UUID");
     await expect(client.getWorkout("../../not-a-uuid")).rejects.toThrow("WHOOP activity ID must be a UUID");
     expect(fetchMock).not.toHaveBeenCalled();

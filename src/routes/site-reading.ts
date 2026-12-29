@@ -5,6 +5,7 @@ import { clampLimit } from "../utils/query";
 import { encodeCursor } from "../lib/http";
 import { apiTags, authSecurity, cursorQuery, okResponses, openApiRegistry } from "../schemas/openapi";
 import { siteLibrary, siteTitle } from "../services/watch";
+import { publicBookPassages } from "../services/public-book-passages";
 
 /**
  * What anuragd.me may read of the owner's reading: GET /v1/site/links and
@@ -109,6 +110,26 @@ app.get("/highlights", async (c) => {
       c.env, documentId ? `${HIGHLIGHTS} AND h.document_id = ?` : HIGHLIGHTS, "h", limit, after, documentId ? [documentId] : [],
     );
     return c.json({ items: items.map(siteHighlight), next_cursor });
+  } catch (error) {
+    if (beforeSiteReading(error)) return c.json({ items: [], next_cursor: null });
+    throw error;
+  }
+});
+
+const siteBookHighlight = openApiRegistry.register("SiteBookHighlightResponse", z.object({
+  id: z.string(),
+  shelf_item_id: z.number().int(),
+  text: z.string(),
+  created_at: z.string(),
+}));
+
+app.get("/book-highlights", async (c) => {
+  const after = cursorOf(c.req.query("cursor"));
+  if (after === undefined) return c.json({ error: "Invalid cursor" }, 400);
+  const limit = clampLimit(c.req.query("limit"), 200, 1000);
+  const sql = `SELECT h.id, s.id AS shelf_item_id, trim(h.text) AS text, h.created_at ${publicBookPassages}`;
+  try {
+    return c.json(await pageOf<z.infer<typeof siteBookHighlight>>(c.env, sql, "h", limit, after));
   } catch (error) {
     if (beforeSiteReading(error)) return c.json({ items: [], next_cursor: null });
     throw error;
@@ -248,6 +269,17 @@ openApiRegistry.registerPath({
     }),
   },
   responses: okResponses(z.object({ items: z.array(siteHighlightSchema), next_cursor: z.string().nullable() })),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/site/book-highlights",
+  tags: [TAG],
+  summary: "Published passages from public shelf books, newest first",
+  description: "Both the passage and its shelf book must be published. Never includes private files, reader IDs, locators, notes or surrounding text.",
+  security: authSecurity,
+  request: { query: pageQuery(1000, 200) },
+  responses: okResponses(z.object({ items: z.array(siteBookHighlight), next_cursor: z.string().nullable() })),
 });
 
 const nullableString = z.string().nullable();

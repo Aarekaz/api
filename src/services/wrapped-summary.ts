@@ -1,3 +1,4 @@
+import { IN_READING_LIST } from "./links/store";
 import type { Env } from "../types/env";
 import { shiftDay } from "../utils/date";
 import { firstArrivalsStatement, listPlaces, visitDays } from "./places";
@@ -136,7 +137,7 @@ export async function wrappedSummary(
     /* 15 */ DB.prepare(
       // Two indexed reads (documents_created, links_read_at) rather than one OR that scans every link.
       `SELECT l.document_id, d.created_at, l.read_at, l.reading_minutes, l.site FROM links l JOIN documents d ON d.id = l.document_id
-       WHERE d.deleted_at IS NULL AND d.created_at >= ? AND d.created_at < ?
+       WHERE d.deleted_at IS NULL AND ${IN_READING_LIST} AND d.created_at >= ? AND d.created_at < ?
        UNION
        SELECT l.document_id, d.created_at, l.read_at, l.reading_minutes, l.site FROM links l JOIN documents d ON d.id = l.document_id
        WHERE d.deleted_at IS NULL AND l.read_at >= ? AND l.read_at < ?`,

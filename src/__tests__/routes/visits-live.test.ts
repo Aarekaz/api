@@ -7,7 +7,7 @@ import visitsRoute from "../../routes/visits";
 function setup(options: { versions?: boolean } = {}) {
   const { db, DB } = testD1({
     migrations: ["0007_location", "0027_visits", "0028_place_names", "0029_journeys", "0032_place_categories", "0039_saved_places", "0040_saved_place_notes",
-      "0041_visit_guess", "0042_utc_offset", "0043_recorded_departure", "0044_visit_corrections", "0046_data_versions", "0048_local_date"],
+      "0041_visit_guess", "0042_utc_offset", "0043_recorded_departure", "0044_visit_corrections", "0046_data_versions", "0048_local_date", "0061_place_answers"],
     sql: "ALTER TABLE location_history ADD COLUMN updated_at TEXT",
   });
   if (options.versions === false) db.exec("DROP TABLE data_versions");
@@ -26,6 +26,45 @@ const stop = (departed: string | null) => ({
 });
 
 describe("live visits", () => {
+  it("includes a stay spanning the start only when overlap is requested", async () => {
+    const { post, get } = setup();
+    await post([stop("2026-12-02T10:00:00Z")]);
+    const path = "/v1/visits?start=2026-11-30T05:00:00Z&end=2026-12-01T05:00:00Z";
+    expect(await (await get(path)).json()).toMatchObject({ items: [] });
+    expect(await (await get(path + "&overlap=1")).json()).toMatchObject({ items: [{ source: "visit" }] });
+    expect(await (await get("/v1/visits?start=2026-12-02T10:00:00Z&overlap=1")).json()).toMatchObject({ items: [] });
+  });
+
+  it("identifies refusals by input position and accepts actual zeroes and duplicates", async () => {
+    const { post, db } = setup();
+    const valid = { ...stop(null), latitude: 0, longitude: 0 };
+    const visits = [valid, { ...valid, latitude: null }, { ...valid, longitude: "  " }, { ...valid, latitude: false }, valid];
+    expect(await (await post(visits)).json()).toEqual({ received: 5, valid: 2, added: 1, rejected_indices: [1, 2, 3] });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM visits").get()).toEqual({ n: 1 });
+  });
+
+  it("never coerces missing coordinates into a correction or saved place in the ocean", async () => {
+    const { post, db, send } = setup();
+    await post([stop(null)]);
+    const move_to = { latitude: null, longitude: "" };
+    expect((await send("/v1/visits/1", "PATCH", { move_to })).status).toBe(400);
+    expect((await send("/v1/visits/saved", "POST", { ...move_to, name: "Home" })).status).toBe(400);
+    expect(db.prepare("SELECT latitude, longitude FROM visits").get()).toEqual({ latitude: 38.806, longitude: -77.058 });
+  });
+
+  it.each([49, 50, 51, 500])("commits data and cache invalidation together for %i stops", async (size) => {
+    const { db, post, get } = setup();
+    const visits = Array.from({ length: size }, (_, i) => ({ ...stop(null), source_key: String(i) }));
+    const tag = (await get("/v1/visits")).headers.get("ETag")!;
+    db.exec("CREATE TRIGGER fail_later BEFORE INSERT ON visits WHEN NEW.source_key = '50' BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+    const res = await post(visits);
+    expect(res.status).toBe(size > 50 ? 500 : 200);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM visits").get()).toEqual({ n: Math.min(size, 50) });
+    expect((await get("/v1/visits", { "If-None-Match": tag })).status).toBe(200);
+    db.exec("DROP TRIGGER fail_later");
+    expect(await (await post(visits)).json()).toMatchObject({ added: Math.max(0, size - 50) });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM visits").get()).toEqual({ n: size });
+  });
   it("fills in the departure when the phone sends the stop again", async () => {
     const { db, post } = setup();
     await post([stop(null)]);
@@ -107,6 +146,16 @@ describe("what the phone gets wrong", () => {
 });
 
 describe("where you woke up", () => {
+  it("includes closed stays of any length until the exact local midnight of departure", async () => {
+    const { post, get, db } = setup();
+    await post([{ ...stop("2026-11-30T05:00:00Z"), utc_offset: -300 }]);
+    const day = async (date: string) => (await (await get("/v1/visits/day?date=" + date + "&offset=-300")).json() as { visits: unknown[] }).visits;
+    expect(await day("2026-11-29")).toHaveLength(1);
+    expect(await day("2026-11-30")).toHaveLength(0);
+    db.exec("UPDATE visits SET local_date = NULL");
+    expect(await day("2026-11-29")).toHaveLength(1);
+    expect(await day("2026-11-30")).toHaveLength(0);
+  });
   it("starts a day with last night's stay, even one the phone never closed", async () => {
     const { post, get } = setup();
     await post([
@@ -121,6 +170,21 @@ describe("where you woke up", () => {
 });
 
 describe("conditional GETs", () => {
+  it("revalidates an answer on a second device and rolls it back if the version fails", async () => {
+    const { db, get, send } = setup();
+    const path = "/v1/visits/answers";
+    const answer = { latitude: 40, longitude: -70, started_at: "2026-11-24T14:00:00Z", ended_at: "2026-11-24T15:00:00Z", answer: "yes" };
+    expect((await send(path, "PUT", answer)).status).toBe(200);
+    const tag = (await get(path)).headers.get("ETag")!;
+    expect((await get(path, { "If-None-Match": tag })).status).toBe(304);
+    expect((await send(path, "PUT", { ...answer, answer: "no" })).status).toBe(200);
+    const updated = await get(path, { "If-None-Match": tag });
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ answers: [{ answer: "no" }] });
+    db.exec("CREATE TRIGGER fail_version BEFORE UPDATE ON data_versions BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+    expect((await send(path, "PUT", answer)).status).toBe(500);
+    expect(await (await get(path)).json()).toMatchObject({ answers: [{ answer: "no" }] });
+  });
   const places = "/v1/visits/places";
 
   it("answers 304 until a write changes the places", async () => {

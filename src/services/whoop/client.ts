@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   whoopBodyMeasurementSchema,
   whoopCollectionResponseSchema,
+  whoopCycleID,
   whoopCycleSchema,
   whoopProfileSchema,
   whoopRecoverySchema,
@@ -351,8 +352,8 @@ export class WhoopClient {
   }
 
   private assertCycleId(cycleId: number): void {
-    if (!Number.isInteger(cycleId) || cycleId <= 0) {
-      throw new Error("WHOOP cycle ID must be a positive integer");
+    if (!whoopCycleID.safeParse(cycleId).success) {
+      throw new Error("WHOOP cycle ID must be a nonzero safe integer");
     }
   }
 

@@ -37,9 +37,12 @@ describe("site refresh", () => {
   it("maps writes to the pages that show them", () => {
     expect(pagesFor("PUT", "/v1/now")).toEqual(["/now"]);
     expect(pagesFor("PATCH", "/v1/site/profile")).toEqual(["/", "/resume"]);
-    expect(pagesFor("DELETE", "/v1/projects/3")).toEqual(["/", "/projects"]);
-    expect(pagesFor("POST", "/v1/photos/upload-presigned")).toEqual(["/photography"]);
+    expect(pagesFor("DELETE", "/v1/projects/3")).toEqual(["/", "/projects", "/now"]);
+    expect(pagesFor("POST", "/v1/photos/upload-presigned")).toEqual(["/photography", "/uses"]);
     expect(pagesFor("PATCH", "/v1/shelf/9/")).toContain("/shelf/books");
+    expect(pagesFor("DELETE", "/v1/highlights/h")).toContain("/shelf/margins");
+    expect(pagesFor("PATCH", "/v1/books/b")).toContain("/shelf/books");
+    expect(pagesFor("PATCH", "/v1/books/b/position")).toEqual([]);
     expect(pagesFor("POST", "/v1/experience")).toEqual(["/resume"]);
     expect(pagesFor("POST", "/v1/documents/abc/publish")).toEqual(["/", "/blog"]);
     // Private things and reads never touch the site.

@@ -1,3 +1,5 @@
+import { JOURNAL_WHEN } from "./journal-words";
+import { activePassageQuery, linkedDraftQuery, recentPassage, type Passage } from "./writing-signal";
 import type { Env } from "../types/env";
 import { publishNotePhotos } from "./note-photos";
 import {
@@ -62,7 +64,7 @@ export async function listDocuments(env: Env, query: {
   kind?: string; folder?: string; updatedSince?: string; includeBody?: boolean; includeDeleted?: boolean; limit?: number;
   after?: [string, string] | null;
 }) {
-  const where: string[] = [];
+  const where: string[] = ["(source IS NULL OR source NOT GLOB 'trail:*')"];
   const binds: unknown[] = [];
   if (!query.includeDeleted) where.push("deleted_at IS NULL");
   if (query.kind && (KINDS as string[]).includes(query.kind)) { where.push("kind = ?"); binds.push(query.kind); }
@@ -99,6 +101,7 @@ export async function uniqueSlug(env: Env, base: string): Promise<string> {
 export interface DocumentInput {
   kind?: unknown; title?: unknown; body?: unknown; folder?: unknown;
   frontmatter?: unknown; visibility?: unknown; status?: unknown; version?: unknown;
+  practice_start?: unknown;
 }
 
 function asString(value: unknown, max: number, field: string): string | undefined {
@@ -107,7 +110,26 @@ function asString(value: unknown, max: number, field: string): string | undefine
   return value;
 }
 
-export async function createDocument(env: Env, input: DocumentInput, now = new Date()): Promise<DocumentRow> {
+export async function createDocument(env: Env, input: DocumentInput, now = new Date(), captureID?: string): Promise<DocumentRow> {
+  if (input.practice_start !== undefined && input.practice_start !== false) {
+    const sources = (input.frontmatter as { readingSources?: unknown } | null)?.readingSources;
+    if (input.practice_start !== true || captureID || input.kind !== "writing" || input.visibility !== "private"
+      || !Array.isArray(sources) || sources.length !== 1 || input.title !== "Untitled"
+      || input.body !== "# Untitled\n\n" || input.folder !== "Writing/Drafts") {
+      throw new DocumentError("Expected an empty private Practice draft", 400);
+    }
+    const mark = await recentPassage(env.DB, now.getTime());
+    if (!mark || mark.document_id !== sources[0]?.link || mark.highlight_id !== sources[0]?.passage) {
+      throw new DocumentError("This passage has changed", 409);
+    }
+    const frontmatter = { readingSources: [{ link: mark.document_id, passage: mark.highlight_id }] };
+    return (await insertDocument(env, { ...input, frontmatter }, now, null, mark)).row;
+  }
+  return (await insertDocument(env, input, now, captureID ? "capture:" + captureID.toLowerCase() : null)).row;
+}
+
+/** Only server-generated, namespaced receipts go into the unique source column. */
+export async function insertDocument(env: Env, input: DocumentInput, now: Date, source: string | null, practice?: Passage) {
   const kind = (input.kind ?? "note") as DocumentKind;
   if (!KINDS.includes(kind)) throw new DocumentError("Unknown kind", 400);
   const title = asString(input.title, 300, "title")?.trim() || (kind === "journal" ? now.toISOString().slice(0, 10) : "Untitled");
@@ -122,11 +144,31 @@ export async function createDocument(env: Env, input: DocumentInput, now = new D
   const id = ulid(now.getTime());
   const slug = await uniqueSlug(env, slugify(title));
   const stamp = now.toISOString();
-  await env.DB.prepare(
+  // Check and insert in one statement. Two devices starting the same exercise
+  // converge without adding a permanent lock on future, explicitly new drafts.
+  const values = "?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1";
+  const insert = practice
+    ? `SELECT ${values} WHERE EXISTS (${activePassageQuery}) AND NOT EXISTS (${linkedDraftQuery})`
+    : `VALUES (${values})`;
+  const refs = practice ? [practice.document_id, practice.highlight_id] : [];
+  const result = await env.DB.prepare(
     `INSERT INTO documents (id, kind, folder, title, slug, body, frontmatter_json, visibility, status, post_id, source, created_at, updated_at, version)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 1)`,
-  ).bind(id, kind, folder, title, slug, body, frontmatter, visibility, status, stamp, stamp).run();
-  return getDocument(env, id);
+     ${insert}
+     ON CONFLICT(source) DO NOTHING`,
+  ).bind(id, kind, folder, title, slug, body, frontmatter, visibility, status, source, stamp, stamp,
+    ...refs, ...refs).run();
+  if (practice && !result.meta.changes) {
+    const existing = await env.DB.prepare(`SELECT * FROM documents WHERE id=(${linkedDraftQuery}) AND EXISTS (${activePassageQuery})`)
+      .bind(...refs, ...refs).first<DocumentRow>();
+    if (!existing) throw new DocumentError("This draft has changed", 409);
+    return { row: existing, created: false };
+  }
+  if (source && !result.meta.changes) {
+    const existing = await env.DB.prepare("SELECT * FROM documents WHERE source = ? AND deleted_at IS NULL").bind(source).first<DocumentRow>();
+    if (!existing) throw new DocumentError("Document not found", 404);
+    return { row: existing, created: false };
+  }
+  return { row: await getDocument(env, id), created: true };
 }
 
 /**
@@ -256,18 +298,24 @@ export async function setPublished(env: Env, id: string, published: boolean, now
   return getDocument(env, id);
 }
 
-export async function searchDocuments(env: Env, q: string, limit = 30) {
+export function searchStatement(env: Env, q: string, limit: number, ask?: { journal: boolean }) {
   const terms = q.replace(/["*()^:]/g, " ").split(/\s+/).filter(Boolean).slice(0, 8);
-  if (terms.length === 0) return [];
+  if (terms.length === 0) return env.DB.prepare("SELECT 1 WHERE 0");
   const match = terms.map((t) => `"${t}"*`).join(" ");
-  const { results } = await env.DB.prepare(
+  return env.DB.prepare(
     `SELECT d.id, d.kind, d.folder, d.title, d.slug, d.visibility, d.status, d.updated_at,
+            ${ask?.journal ? `CASE WHEN d.kind='journal' THEN ${JOURNAL_WHEN} END AS happened_at,` : ""}
             snippet(documents_fts, 1, '[', ']', '…', 12) AS snippet
        FROM documents_fts JOIN documents d ON d.rowid = documents_fts.rowid
       WHERE documents_fts MATCH ? AND d.deleted_at IS NULL
+        ${ask ? `AND ((d.kind != 'journal' AND d.visibility != 'locked') ${ask.journal ? "OR d.kind='journal'" : ""})` : ""}
+        AND (d.source IS NULL OR d.source NOT GLOB 'trail:*')
       ORDER BY rank LIMIT ?`,
-  ).bind(match, Math.min(limit, 100)).all();
-  return results;
+  ).bind(match, Math.min(limit, 100));
+}
+
+export async function searchDocuments(env: Env, q: string, limit = 30) {
+  return (await searchStatement(env, q, limit).all()).results;
 }
 
 export const INBOX_FOLDER = "Inbox";
@@ -280,7 +328,7 @@ export const INBOX_FOLDER = "Inbox";
  * note is called "Photo" ("3 photos") and the link stays in its body.
  */
 export async function captureToInbox(env: Env, text: string, now = new Date(),
-  options: { photos?: string[]; textIsLink?: boolean } = {}): Promise<DocumentRow> {
+  options: { photos?: string[]; textIsLink?: boolean; captureID?: string } = {}): Promise<DocumentRow> {
   const trimmed = text.trim();
   const photos = options.photos ?? [];
   if (!trimmed && photos.length === 0) throw new DocumentError("text is required", 400);
@@ -297,5 +345,5 @@ export async function captureToInbox(env: Env, text: string, now = new Date(),
   }
   const content = [remainder, ...photos.map((url) => `![](${url})`)].filter(Boolean).join("\n\n");
   const body = `# ${title}\n\n${content}${content ? "\n" : ""}`;
-  return createDocument(env, { kind: "note", title, body, folder: INBOX_FOLDER }, now);
+  return createDocument(env, { kind: "note", title, body, folder: INBOX_FOLDER }, now, options.captureID);
 }

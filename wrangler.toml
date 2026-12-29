@@ -13,6 +13,7 @@ enabled = true
 mode = "smart"
 
 [vars]
+DISCOVER_COMPARE = "1"
 API_VERSION = "0.4.0"
 R2_PUBLIC_BASE_URL = "https://media.anuragd.me"
 API_BASE_URL = "https://api.anuragd.me"
@@ -22,6 +23,8 @@ WHOOP_REDIRECT_URI = "https://api.anuragd.me/integrations/whoop/callback"
 # Secrets (never commit values): wrangler secret put SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET
 SPOTIFY_REDIRECT_URI = "https://api.anuragd.me/integrations/spotify/callback"
 OS_BASE_URL = "https://os.anuragd.me"
+# Public profile ID, stable if the owner renames the account.
+ANILIST_USER_ID = "5817209"
 # Timezone for WakaTime's hourly buckets. Daily totals already come from WakaTime in the
 # account's timezone; without this the hours fell back to UTC and ran four hours ahead.
 WAKATIME_TIMEZONE = "America/New_York"
@@ -48,6 +51,9 @@ bucket_name = "api-private"
 
 # Photography thumbnails on upload (services/photo-thumbs.ts).
 # POST /v1/photos/thumbs?apply=1 makes them for older photos.
+[ai]
+binding = "AI"
+
 [images]
 binding = "IMAGES"
 

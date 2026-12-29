@@ -1,8 +1,12 @@
 export interface Env {
   DB: D1Database;
+  AI?: {run(model: string, input: Record<string, unknown>): Promise<unknown>};
+  DISCOVER_COMPARE?: string;
+  OS_TOKEN_PASS_KEY?: string;
   R2_BUCKET: R2Bucket;
   /** Private bucket (no public domain): journal photos, note photos (notes/), backups. */
   R2_PRIVATE?: R2Bucket;
+  ANILIST_USER_ID?: string;
   /** Optional Cloudflare Images binding: Photography thumbnails on upload (services/photo-thumbs.ts). */
   IMAGES?: ImagesBinding;
   API_TOKEN: string;

@@ -13,7 +13,7 @@ export interface Article {
   icon: string | null;
 }
 
-function absolute(src: string | undefined, base: string): string | null {
+export function absolute(src: string | undefined, base: string): string | null {
   if (!src || src.startsWith("data:")) return null;
   try {
     const url = new URL(decodeEntities(src.trim()), base);
@@ -24,8 +24,8 @@ function absolute(src: string | undefined, base: string): string | null {
 }
 
 function attr(tag: string, name: string): string | undefined {
-  const m = tag.match(new RegExp(`\\b${name}\\s*=\\s*("([^"]*)"|'([^']*)')`, "i"));
-  return m ? (m[2] ?? m[3]) : undefined;
+  const m = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\x60]+))`, "i"));
+  return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
 }
 
 /** Profile pictures and tiny thumbnails: X's avatars, Substack's 40-pixel crops, "X avatar for @…". */
@@ -46,12 +46,16 @@ function isSocialLinks(block: string): boolean {
 }
 
 /** An image as Markdown, or "" for tracking pixels, avatars and inline data. */
-function imageMarkdown(tag: string, base: string): string {
-  const src = absolute(attr(tag, "src") ?? attr(tag, "data-src") ?? attr(tag, "srcset")?.split(/[\s,]/)[0], base);
+export function imageMarkdown(tag: string, base: string): string {
+  const src = absolute(attr(tag, "src"), base) ?? absolute(attr(tag, "data-src"), base)
+    ?? absolute(attr(tag, "srcset")?.trim().split(/[\s,]/)[0], base);
   if (!src) return "";
   const width = Number(attr(tag, "width") ?? "0"), height = Number(attr(tag, "height") ?? "0");
-  if ((width > 0 && width < 40) || (height > 0 && height < 40)) return "";
   const alt = decodeEntities(attr(tag, "alt") ?? "").replace(/[\[\]]/g, "").trim();
+  // An inline equation often has precisely the height of one line of text.
+  const formula = /[=∑∫√²^]|(?:^|[^a-z])(?:latex|katex|math|equation|formula)\b/i.test(alt + " " + src);
+  const min = formula ? 3 : 40;
+  if ((width > 0 && width < min) || (height > 0 && height < min)) return "";
   if (isAvatar(src, alt)) return "";
   return `![${alt}](${src})`;
 }
@@ -65,8 +69,13 @@ export function isBoilerplate(line: string): boolean {
   const text = line.replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/^(#{1,6} |- |> )/, "").replace(/[*_]/g, "").trim();
   if (text.length > 200) return false;
-  return /\b(subscribe|subscribed|paid subscriber)\b/i.test(text)
-    || /^thanks for reading\b/i.test(text)
+  return /^subscribe(?:d| now| for free)?[.!]?$/i.test(text)
+    || /^(?:please )?subscribe (?:for free|to receive)\b|^become a paid subscriber\b/i.test(text)
+    || /(?:^|[.!?]\s+)subscribe to (my|our|this|the) (newsletters?|blog|publication)\b/i.test(text)
+    || /^thanks for reading\b.*\b(?:subscribe|subscriber)\b/i.test(text)
+    || /^subscribe (?:for more |to get )|^continue reading this post for free\b/i.test(text)
+    || /^(?:subscribe|sign in|log in|register) (?:now )?to (?:continue reading|keep reading|unlock this (?:article|post|story))\b/i.test(text)
+    || /^(?:download .+ on newsletter signup|share this post .+ for the referrals|share this):?[.!]?$/i.test(text)
     || /^get \d+% off\b/i.test(text)
     || /copy shortlink|manage subscriptions|view post in reader|report this content/i.test(text)
     || /^(share|like|comment|restack|sign up|sign in|log in|discussion about this post|related|leave a comment|get my newsletter|newsletter)$/i.test(text)
@@ -75,11 +84,16 @@ export function isBoilerplate(line: string): boolean {
 
 /** Stored Markdown with avatars and newsletter furniture taken out (for text saved before the rules existed). */
 export function cleanMarkdown(markdown: string, url?: string): string {
+  return cleanBlocks(markdown.split("\n\n"), url);
+}
+
+function cleanBlocks(lines: string[], url?: string): string {
   const seen = new Set<string>();
   let path: string | null = null;
   try { path = url ? new URL(url).pathname.replace(/\/$/, "") : null; } catch { /* keep null */ }
-  const blocks = markdown.split("\n\n").map((b) => b.trim()).filter((block) => {
+  const blocks = lines.map((b) => b.trim()).filter((block) => {
     if (!block) return false;
+    if (block.startsWith("```")) return true;
     const image = block.match(/^!\[([^\]]*)\]\((\S+)\)$/);
     if (image) {
       if (isAvatar(image[2], image[1])) return false;
@@ -90,17 +104,18 @@ export function cleanMarkdown(markdown: string, url?: string): string {
       try { if (new URL(linkHeading[1]).pathname.replace(/\/$/, "") !== path) return false; } catch { return false; }
     }
     // Pages that render the story twice (a mobile and a desktop copy) or repeat a card: keep the first.
-    if (block.length >= 40 && !block.startsWith("```")) {
+    if (block.length >= 40) {
       if (seen.has(block)) return false;
       seen.add(block);
     }
     return true;
   });
-  // A run of three or more pictures at the very end is a row of thumbnails or logos, not the story.
+  // A gallery can end the story. Only drop thumbnail strips following footer controls.
   let end = blocks.length;
   while (end > 0 && /^!\[/.test(blocks[end - 1])) end--;
-  if (blocks.length - end >= 3) blocks.splice(end);
-  return unwrapRedirects(blocks.join("\n\n"));
+  const footer = lines[lines.length - (blocks.length - end) - 1];
+  if (blocks.length - end >= 3 && footer && (isBoilerplate(footer) || isSocialLinks(footer))) blocks.splice(end);
+  return blocks.map((block) => block.startsWith("```") ? block : unwrapRedirects(block)).join("\n\n");
 }
 
 /** Links that go through a tracker first (Google Docs' google.com/url?q=…, Facebook's l.php?u=…) point at where they go. */
@@ -141,9 +156,21 @@ function plain(html: string): string {
   return decodeEntities(html.replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
 
+/** Prefer the writer's TeX. Flattening a fraction or power changes its value. */
+export function mathText(raw: string, alt?: string): string {
+  const tex = raw.match(/<annotation\b[^>]*encoding=["']application\/x-tex["'][^>]*>([\s\S]*?)<\/annotation>/i)?.[1];
+  if (tex || alt) return decodeEntities(tex || alt || "").trim();
+  if (/<(?:mfrac|mroot|msqrt|msub|msup|msubsup|munder|mover|munderover|mtable)\b/i.test(raw)) return "";
+  return plain(raw.replace(/<annotation\b[\s\S]*?<\/annotation>/gi, ""));
+}
+
 /** Text with its emphasis and links kept as Markdown: **bold**, *italic*, [text](url). */
-function inline(html: string, base: string): string {
+export function inline(html: string, base: string): string {
   const marked = html
+    .replace(/<math\b([^>]*)>([\s\S]*?)<\/math>/gi, (_, attrs, raw) => {
+      const tex = mathText(raw, attr("<math " + attrs + ">", "alttext"));
+      return tex ? "$" + tex.replace(/</g, "&lt;").replace(/>/g, "&gt;") + "$" : "";
+    })
     .replace(/<br\s*\/?>/gi, " ")
     .replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_, __, inner) => {
       const text = plain(inner);
@@ -175,21 +202,24 @@ function metaTags(html: string): Map<string, string> {
   return meta;
 }
 
-/**
- * Pages without an <article> tag bring their shop, menus and newsletter boxes along.
- * The story runs from the first real paragraph to the last one, so cut what's outside
- * (keeping a heading or image that leads straight into it).
- */
+// Short openings, sign-offs and even whole sections can be only a few words.
+// Trim recognizable controls at the edges, never everything up to a long paragraph.
 export function trimToArticle(lines: string[]) {
-  const isProse = (l: string) => !/^(#{1,6} |- |> |!\[|```|\| )/.test(l)
-    && l.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`]/g, "").length >= 100;
-  const first = lines.findIndex(isProse);
-  if (first < 0) return;
-  let last = lines.length - 1;
-  while (last > first && !isProse(lines[last]) && !/^(- |\d+\. |> |```|!\[|\| )/.test(lines[last])) last--;
-  let start = first;
-  while (start > 0 && start > first - 2 && /^(#{1,6} |!\[)/.test(lines[start - 1])) start--;
-  lines.splice(last + 1);
+  const control = (line: string) => /^(?:#{1,6} )?(?:your cart|order the (?:book|bestseller)|subscribe|click here|join [\d,.]+[km]?\+? readers|connect with me|[●•] newsletter)$/i.test(line)
+    || /^#{1,6} go back to /i.test(line);
+  let start = 0;
+  // Some builders wrap each menu label in <p> instead of using <nav>.
+  // Only skip a group of labels before a title with clear navigation cues.
+  const title = lines.findIndex((line) => line.startsWith("# "));
+  if (title === 1 && /^© .+ \d{4}$/.test(lines[0])) start = title;
+  if (title > 1) {
+    const lead = lines.slice(0, title);
+    if (lead.every((line) => /^\d+\. \[[^\]]+\]\(https?:\/\/\S+\)$/.test(line))) start = title;
+    if (lead.every((line) => line.startsWith("![") || /^[\p{L}]+$/u.test(line))
+      && lead.filter((line) => /^(?:home|about|contact|login|search)$/i.test(line)).length >= 2) start = title;
+  }
+  while (start < lines.length && control(lines[start])) start++;
+  while (lines.length > start && control(lines[lines.length - 1])) lines.pop();
   lines.splice(0, start);
 }
 
@@ -256,6 +286,15 @@ export function extractArticle(html: string, url: string): Article {
   for (const tag of ["script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form", "iframe", "button", "figcaption"]) {
     content = content.replace(new RegExp(`<${tag}\\b[\\s\\S]*?<\\/${tag}>`, "gi"), "");
   }
+  content = content.replace(/<a\b[^>]*\bclass=["'][^"']*\bnav[_-]menu[_-]item\b[^"']*["'][^>]*>[\s\S]*?<\/a>/gi, "");
+  // Distill-style papers use literal TeX, including '<' comparisons. Protect it
+  // before stripping HTML. A grid puts math and its captions outside paragraphs.
+  content = content.replace(/<div\b[^>]*class=["']math-grid["'][^>]*>((?:<(?!\/?div\b)|[^<]|<div\b[^>]*>(?:(?!<\/?div\b)[\s\S])*<\/div>)*)<\/div>/gi,
+    (_, grid: string) => `<p>${grid.replace(/<div\b[^>]*>/gi, " ").replace(/<\/div>/gi, "</p><p>")}</p>`);
+  content = content.replace(/<d-math\b([^>]*)>([\s\S]*?)<\/d-math>/gi, (_, attrs: string, tex: string) => {
+    const safe = tex.trim().replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return /\bblock\b/i.test(attrs) ? "<mdmath>" + safe + "</mdmath>" : "`" + safe + "`";
+  });
   const articles = [...content.matchAll(/<article\b[^>]*>([\s\S]*?)<\/article>/gi)].map((m) => m[1]);
   const scope = articles.sort((a, b) => b.length - a.length)[0]
     ?? content.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i)?.[1]
@@ -276,41 +315,43 @@ export function extractArticle(html: string, url: string): Article {
     if (!Number.isFinite(n)) n = 0;
     return inner.replace(/<li\b/gi, () => `<li data-n="${++n}"`);
   });
-  // Images become their own paragraphs, so the reader can show them in place.
-  const withImages = withNumbers.replace(/<img\b[^>]*>/gi, (tag) => {
-    const md = imageMarkdown(tag, url);
-    return md ? `<p>${md}</p>` : "";
-  });
-
   const lines: string[] = [];
-  for (const m of withImages.matchAll(/<(h[1-6]|p|li|blockquote|pre|mdtable)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
+  const equation = (tex: string) => "```math\n" + decodeEntities(tex) + "\n```";
+  for (const m of withNumbers.matchAll(/<img\b[^>]*>|<(h[1-6]|p|li|blockquote|pre|mdtable|mdmath)\b([^>]*)>([\s\S]*?)<\/\1>/gi)) {
+    if (!m[1]) {
+      const image = imageMarkdown(m[0], url);
+      if (image) lines.push(image);
+      continue;
+    }
     const tag = m[1].toLowerCase();
     const number = tag === "li" ? attr(`<li ${m[2]}>`, "data-n") : undefined;
     const bullet = number ? `${number}. ` : "- ";
     if (tag === "mdtable") { lines.push(tables[Number(m[3])]); continue; }
+    if (tag === "mdmath") { lines.push(equation(m[3])); continue; }
     if (tag === "pre") {
       const code = decodeEntities(m[3].replace(/<[^>]+>/g, "")).trimEnd();
       if (code.trim()) lines.push("```\n" + code + "\n```");
       continue;
     }
-    // An image wrapped in a paragraph that already holds text splits into both.
-    const inner = m[3].replace(/<p>(!\[[^\]]*\]\([^)]+\))<\/p>/g, "\n$1\n");
-    if (inner.includes("![")) {
-      for (const part of inner.split("\n")) {
-        const image = part.match(/^!\[[^\]]*\]\([^)]+\)$/);
-        if (image) { lines.push(image[0]); continue; }
-        const piece = inline(part, url);
-        if (piece.length >= 2) lines.push(tag[0] === "h" ? `${headingMarks(tag)} ${piece}` : tag === "li" ? `${bullet}${piece}` : tag === "blockquote" ? `> ${piece}` : piece);
-      }
-      continue;
+    // Insert images only after matching the whole paragraph. A synthetic </p>
+    // inside it would end the match early and lose everything after the image.
+    const appendText = (part: string) => {
+      const text = inline(part, url);
+      if (!text) return;
+      if (tag[0] === "h") lines.push(`${headingMarks(tag)} ${text}`);
+      else if (tag === "li") lines.push(`${bullet}${text}`);
+      else if (tag === "blockquote") lines.push(`> ${text}`);
+      else lines.push(text);
+    };
+    let start = 0;
+    for (const img of m[3].matchAll(/<img\b[^>]*>|<mdmath>([\s\S]*?)<\/mdmath>/gi)) {
+      const md = img[1] === undefined ? imageMarkdown(img[0], url) : equation(img[1]);
+      if (!md) continue;
+      appendText(m[3].slice(start, img.index));
+      lines.push(md);
+      start = img.index + img[0].length;
     }
-    // Code keeps its words as they are; everything else keeps bold, italics and links.
-    const text = inline(m[3], url);
-    if (text.length < 2) continue;
-    if (tag[0] === "h") lines.push(`${headingMarks(tag)} ${text}`);
-    else if (tag === "li") lines.push(`${bullet}${text}`);
-    else if (tag === "blockquote") lines.push(`> ${text}`);
-    else lines.push(text);
+    appendText(m[3].slice(start));
   }
   // Old hand-made pages (paulgraham.com) have no paragraphs at all: the essay is one block of text split
   // by blank lines (<br><br>), so the pass above finds only the menu's images. Read that block instead.
@@ -318,17 +359,22 @@ export function extractArticle(html: string, url: string): Article {
   // Pages built in the browser (Notion, many app-made blogs) have no paragraphs either: every line is a
   // <div>. Read those as their blocks, in order. Both fallbacks run only when the pass above found little.
   if (proseWords(lines) < 150) {
+    const withImages = withNumbers.replace(/<img\b[^>]*>/gi, (tag) => {
+      const md = imageMarkdown(tag, url);
+      return md ? `<p>${md}</p>` : "";
+    });
     const fallback = [breakSeparated(scope, url), divBlocks(withImages, url)]
       .filter((f): f is string[] => f !== null)
       .sort((a, b) => proseWords(b) - proseWords(a))[0];
     if (fallback && proseWords(fallback) > proseWords(lines) * 2) lines.splice(0, lines.length, ...fallback);
   }
-  for (let i = lines.length - 1; i >= 0; i--) if (isBoilerplate(lines[i])) lines.splice(i, 1);
+  for (let i = lines.length - 1; i >= 0; i--) if (!lines[i].startsWith("```") && isBoilerplate(lines[i])) lines.splice(i, 1);
   trimToArticle(lines);
   // Drop a leading heading that only repeats the title.
   if (title && lines[0]?.replace(/^#{1,6} /, "").replace(/\*/g, "") === title) lines.shift();
   // Long reads are long (a 147-minute essay is ~600k characters); documents hold up to 1M.
-  const markdown = cleanMarkdown(lines.join("\n\n"), url).slice(0, 950_000);
+  const markdown = cleanBlocks(lines, url);
+  if (markdown.length > 950_000) throw new Error("Article exceeds the saved text limit");
   const words = markdown.replace(/!\[[^\]]*\]\([^)]+\)/g, "").split(/\s+/).filter(Boolean).length;
   const lead = absolute(meta.get("og:image") || meta.get("twitter:image"), url);
   // A profile picture isn't a cover (X gives the author's face as the page's picture).

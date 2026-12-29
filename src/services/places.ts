@@ -1,7 +1,7 @@
 import { applySaved, buildChapters, type MonthCount, type MonthMode, type MonthPlace, type SavedPlace } from "./chapters";
-import { bumpDataVersion } from "./data-versions";
+import { versionedBatch } from "./data-versions";
 import type { Env } from "../types/env";
-import { dayAtOffset, dayInZone, shiftDay } from "../utils/date";
+import { dayAtOffset, dayInZone } from "../utils/date";
 
 /**
  * Places: visits, the journeys between them, names looked up on a device and
@@ -20,10 +20,15 @@ export interface VisitInput {
 
 export const str = (v: unknown, max = 300) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
 export const isDate = (v: unknown) => typeof v === "string" && !Number.isNaN(Date.parse(v));
+const num = (v: unknown) => {
+  if (typeof v !== "number" && !(typeof v === "string" && v.trim())) return null;
+  return Number.isFinite(Number(v)) ? Number(v) : null;
+};
+
 /** Minutes from UTC where it happened (-840…840), or null. */
 const offsetIn = (v: unknown) => {
-  const n = Number(v);
-  return v !== null && v !== undefined && v !== "" && Number.isInteger(n) && Math.abs(n) <= 840 ? n : null;
+  const n = num(v);
+  return n !== null && Number.isInteger(n) && Math.abs(n) <= 840 ? n : null;
 };
 
 export type CleanVisit = {
@@ -47,9 +52,16 @@ export function localDate(at: string, utcOffset: number | null): string {
   return utcOffset !== null ? dayAtOffset(at, utcOffset) : homeDay(at);
 }
 
+export function coordinates(point: { latitude?: unknown; longitude?: unknown }) {
+  const latitude = num(point.latitude), longitude = num(point.longitude);
+  if (latitude === null || longitude === null || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return null;
+  return { latitude, longitude };
+}
+
 export function cleanVisit(v: VisitInput): CleanVisit | null {
-  const lat = Number(v.latitude), lng = Number(v.longitude);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const point = coordinates(v);
+  if (!point) return null;
+  const { latitude: lat, longitude: lng } = point;
   if (!isDate(v.arrived_at)) return null;
   const source = str(v.source, 40);
   if (!source) return null;
@@ -69,7 +81,6 @@ export interface JourneyInput {
   started_at?: unknown; ended_at?: unknown; start_lat?: unknown; start_lng?: unknown; end_lat?: unknown; end_lng?: unknown;
   distance_m?: unknown; mode?: unknown; points?: unknown; source?: unknown; source_key?: unknown; utc_offset?: unknown;
 }
-const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null);
 
 export function cleanJourney(j: JourneyInput) {
   if (!isDate(j.started_at)) return null;
@@ -77,7 +88,8 @@ export function cleanJourney(j: JourneyInput) {
   if (!source) return null;
   const started = new Date(j.started_at as string).toISOString();
   const points = Array.isArray(j.points)
-    ? (j.points as unknown[]).filter((p): p is number[] => Array.isArray(p) && p.length >= 2 && p.every((x) => Number.isFinite(Number(x))))
+    ? j.points.filter((p) => Array.isArray(p) && p.length >= 2 && p.every((x) => num(x) !== null)
+        && Math.abs(Number(p[0])) <= 90 && Math.abs(Number(p[1])) <= 180)
         .slice(0, 2000).map((p) => p.slice(0, 3).map(Number))
     : null;
   const mode = str(j.mode, 40)?.toLowerCase() ?? null;
@@ -106,8 +118,8 @@ export function cleanSaved(b: Record<string, unknown>, partial = false) {
   if (b.kind !== undefined || !partial) out.kind = KINDS.includes(String(b.kind)) ? String(b.kind) : "other";
   for (const [k, lo, hi] of [["latitude", -90, 90], ["longitude", -180, 180]] as const) {
     if (b[k] === undefined && partial) continue;
-    const v = Number(b[k]);
-    if (!Number.isFinite(v) || v < lo || v > hi) return null;
+    const v = num(b[k]);
+    if (v === null || v < lo || v > hi) return null;
     out[k] = v;
   }
   if (b.radius_m !== undefined || !partial) out.radius_m = Math.round(Math.min(Math.max(Number(b.radius_m) || 150, 25), 2000));
@@ -151,8 +163,6 @@ const local = (col: string, param: string, prefix = "") =>
  */
 const dayOf = (col: string, param: string, prefix = "") => `COALESCE(${prefix}local_date, date(${local(col, param, prefix)}))`;
 
-const shiftDate = shiftDay;
-
 const WITH_NAME = `SELECT v.*, ${KEY_V} AS key, n.name AS place_name, n.city AS place_city
      FROM shown_visits AS v LEFT JOIN place_names AS n ON n.key = ${KEY_V}`;
 
@@ -161,22 +171,29 @@ const changed = (results: Array<{ meta?: { changes?: number } }>) => results.red
 /** Runs statements 50 to a batch and counts the rows they changed. */
 async function inBatches(env: Env, statements: D1PreparedStatement[]) {
   let n = 0;
-  for (let i = 0; i < statements.length; i += 50) n += changed(await env.DB.batch(statements.slice(i, i + 50)));
+  for (let i = 0; i < statements.length; i += 50) n += changed(await versionedBatch(env, "places", statements.slice(i, i + 50)));
   return n;
 }
 
-const placesChanged = (env: Env) => bumpDataVersion(env, "places");
+/** A single INSERT, UPDATE or DELETE with RETURNING. A miss leaves the version unchanged. */
+async function writePlace(env: Env, statement: D1PreparedStatement) {
+  const [result] = await versionedBatch(env, "places", [statement]);
+  return result.results[0] ?? null;
+}
 
 // MARK: Visits
 
 export type VisitRow = { id: number; arrived_at: string } & Record<string, unknown>;
 
 /** Visits newest first, `limit + 1` of them so the caller can tell there's another page. */
-export async function listVisits(env: Env, q: { start: string; end: string; limit: number; after?: [string, number] | null }) {
+export async function listVisits(env: Env, q: { overlap?: boolean; start: string; end: string; limit: number; after?: [string, number] | null }) {
+  const range = q.overlap
+    ? "(arrived_at BETWEEN ? AND ? OR (arrived_at < ? AND departed_at > ?))"
+    : "arrived_at BETWEEN ? AND ?";
   const after = q.after ? " AND (arrived_at < ? OR (arrived_at = ? AND id < ?))" : "";
   const { results } = await env.DB.prepare(
-    `SELECT * FROM shown_visits WHERE arrived_at BETWEEN ? AND ?${after} ORDER BY arrived_at DESC, id DESC LIMIT ?`,
-  ).bind(q.start, q.end, ...(q.after ? [q.after[0], q.after[0], q.after[1]] : []), q.limit + 1).all<VisitRow>();
+    `SELECT * FROM shown_visits WHERE ${range}${after} ORDER BY arrived_at DESC, id DESC LIMIT ?`,
+  ).bind(q.start, q.end, ...(q.overlap ? [q.start, q.start] : []), ...(q.after ? [q.after[0], q.after[0], q.after[1]] : []), q.limit + 1).all<VisitRow>();
   return results;
 }
 
@@ -201,7 +218,6 @@ export async function addVisits(env: Env, visits: CleanVisit[], now = new Date()
      WHERE visits.departed_at IS NULL AND excluded.departed_at IS NOT NULL AND excluded.departed_at > visits.arrived_at`,
   ).bind(v.latitude, v.longitude, v.arrived_at, v.departed_at, v.place, v.address, v.city, v.country, v.source, v.source_key, stamp, v.utc_offset, v.local_date)));
   if (added > 0) {
-    await placesChanged(env);
     // A live visit from the phone also becomes "where I am now" for Today.
     const live = visits.filter((v) => v.source === "visit").sort((a, b) => b.arrived_at.localeCompare(a.arrived_at))[0];
     if (live && now.getTime() - Date.parse(live.arrived_at) < 6 * 3600_000) {
@@ -227,9 +243,7 @@ export async function correctVisit(env: Env, id: number, change: VisitCorrection
     args.push(change.moveTo.latitude, change.moveTo.longitude);
   }
   if (!sets.length) return null;
-  const row = await env.DB.prepare(`UPDATE visits SET ${sets.join(", ")} WHERE id = ? RETURNING *`).bind(...args, id).first();
-  if (row) await placesChanged(env);
-  return row;
+  return writePlace(env, env.DB.prepare(`UPDATE visits SET ${sets.join(", ")} WHERE id = ? RETURNING *`).bind(...args, id));
 }
 
 // MARK: Answers to guesses
@@ -242,8 +256,9 @@ export interface CleanAnswer {
 
 /** An answer from the app, or null: a place, a start before its end, yes or no. */
 export function cleanAnswer(b: Record<string, unknown>): CleanAnswer | null {
-  const lat = Number(b.latitude), lng = Number(b.longitude);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const point = coordinates(b);
+  if (!point) return null;
+  const { latitude: lat, longitude: lng } = point;
   const start = typeof b.started_at === "string" && isDate(b.started_at) ? new Date(b.started_at).toISOString() : null;
   const end = typeof b.ended_at === "string" && isDate(b.ended_at) ? new Date(b.ended_at).toISOString() : null;
   if (!start || !end || end <= start) return null;
@@ -262,13 +277,14 @@ export async function listAnswers(env: Env) {
 /** Saves an answer; the same place and start again changes it (you changed your mind). */
 export async function setAnswer(env: Env, a: CleanAnswer, now = new Date()) {
   const stamp = now.toISOString();
-  return env.DB.prepare(
+  const statement = env.DB.prepare(
     `INSERT INTO place_answers (place_key, latitude, longitude, started_at, ended_at, answer, evidence, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(place_key, started_at) DO UPDATE SET answer = excluded.answer, ended_at = excluded.ended_at,
        evidence = COALESCE(excluded.evidence, place_answers.evidence), updated_at = excluded.updated_at
      RETURNING *`,
-  ).bind(a.place_key, a.latitude, a.longitude, a.started_at, a.ended_at, a.answer, a.evidence, stamp, stamp).first();
+  ).bind(a.place_key, a.latitude, a.longitude, a.started_at, a.ended_at, a.answer, a.evidence, stamp, stamp);
+  return writePlace(env, statement);
 }
 
 // MARK: The map
@@ -378,23 +394,24 @@ export async function visitDays(env: Env, year: string | null, offset: number) {
 
 /** One local day: its visits (with where you woke up) and the journeys between them, in order. */
 export async function visitDay(env: Env, date: string, offset: number) {
-  // The day is the local day where you were: local_date, plus stays that began
-  // up to two days before and ran into it (their departure read in the row's
-  // own offset). A row without local_date is found the old way, by a UTC window
-  // two days wide (any offset is within ±14 h) read in its offset or the reader's.
+  // Bound the lookup for arrivals, never for a known stay still in progress.
+  // Open-ended stays use the separate, limited overnight inference below.
   const near = [new Date(Date.parse(`${date}T00:00:00Z`) - 2 * 86_400_000).toISOString(),
     new Date(Date.parse(`${date}T00:00:00Z`) + 2 * 86_400_000).toISOString()];
   const visits = await env.DB.prepare(
     `${WITH_NAME}
-     WHERE v.local_date BETWEEN ?5 AND ?2
-       AND (v.local_date = ?2 OR (v.departed_at IS NOT NULL AND date(${local("departed_at", "?1", "v.")}) >= ?2))
+     WHERE v.local_date = ?2
      UNION ALL
      ${WITH_NAME}
      WHERE v.local_date IS NULL AND v.arrived_at >= ?3 AND v.arrived_at < ?4
-       AND (date(${local("arrived_at", "?1", "v.")}) = ?2
-         OR (date(${local("arrived_at", "?1", "v.")}) < ?2 AND v.departed_at IS NOT NULL AND date(${local("departed_at", "?1", "v.")}) >= ?2))
+       AND date(${local("arrived_at", "?1", "v.")}) = ?2
+     UNION ALL
+     ${WITH_NAME}
+     WHERE v.departed_at > ?3 AND v.arrived_at < ?4
+       AND ${dayOf("arrived_at", "?1", "v.")} < ?2
+       AND julianday(v.departed_at) > julianday(?2, printf('%+d minutes', -COALESCE(v.utc_offset, ?1)))
      ORDER BY arrived_at`,
-  ).bind(offset, date, ...near, shiftDate(date, -2)).all();
+  ).bind(offset, date, ...near).all();
   const journeys = await env.DB.prepare(
     `SELECT * FROM journeys WHERE local_date = ?2
      UNION ALL
@@ -413,7 +430,7 @@ export async function visitDay(env: Env, date: string, offset: number) {
      WHERE v.arrived_at < ?1 AND v.arrived_at > ?2 AND v.source != 'photos' ORDER BY v.arrived_at DESC LIMIT 1`,
   ).bind(start, new Date(Date.parse(start) - 3 * 86_400_000).toISOString()).first<{ id: number; departed_at: string | null }>();
   const list = visits.results as unknown[];
-  if (before && !rows.some((r) => r.id === before.id) && (before.departed_at == null || before.departed_at > start)) {
+  if (before && !rows.some((r) => r.id === before.id) && before.departed_at == null) {
     list.unshift({ ...before, woke_here: true });
   }
   return { date, start, end, utc_offset: dayOffset, visits: list, journeys: journeys.results };
@@ -551,29 +568,22 @@ export async function listSaved(env: Env) {
 
 export async function addSaved(env: Env, p: Record<string, unknown>, now = new Date()) {
   const stamp = now.toISOString();
-  const row = await env.DB.prepare(
+  return writePlace(env, env.DB.prepare(
     `INSERT INTO saved_places (name, kind, latitude, longitude, radius_m, address, starts_on, ends_on, note, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-  ).bind(p.name, p.kind, p.latitude, p.longitude, p.radius_m, p.address ?? null, p.starts_on ?? null, p.ends_on ?? null, p.note ?? null, stamp, stamp).first();
-  if (row) await placesChanged(env);
-  return row;
+  ).bind(p.name, p.kind, p.latitude, p.longitude, p.radius_m, p.address ?? null, p.starts_on ?? null, p.ends_on ?? null, p.note ?? null, stamp, stamp));
 }
 
 export async function updateSaved(env: Env, id: number, p: Record<string, unknown>, now = new Date()) {
   const fields = Object.keys(p);
-  const row = await env.DB.prepare(
+  return writePlace(env, env.DB.prepare(
     `UPDATE saved_places SET ${[...fields.map((f) => `${f} = ?`), "updated_at = ?"].join(", ")} WHERE id = ? RETURNING *`,
-  ).bind(...fields.map((f) => p[f] as string | number | null), now.toISOString(), id).first();
-  if (row) await placesChanged(env);
-  return row;
+  ).bind(...fields.map((f) => p[f] as string | number | null), now.toISOString(), id));
 }
 
 /** Removes a saved place (the visits stay). True when there was one. */
 export async function deleteSaved(env: Env, id: number) {
-  const r = await env.DB.prepare("DELETE FROM saved_places WHERE id = ?").bind(id).run();
-  const deleted = (r.meta.changes ?? 0) > 0;
-  if (deleted) await placesChanged(env);
-  return deleted;
+  return (await writePlace(env, env.DB.prepare("DELETE FROM saved_places WHERE id = ? RETURNING id").bind(id))) !== null;
 }
 
 // MARK: Names
@@ -583,13 +593,12 @@ export interface PlaceNameInput { key: string; name?: unknown; city?: unknown; c
 /** Names (and Apple's category and place ID) looked up on a device. Missing fields keep what's already there. */
 export async function saveNames(env: Env, names: PlaceNameInput[], now = new Date()) {
   const stamp = now.toISOString();
-  const n = await inBatches(env, names.map((n) => env.DB.prepare(
+  await inBatches(env, names.map((n) => env.DB.prepare(
     `INSERT INTO place_names (key, name, city, country, category, map_item_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET name = COALESCE(excluded.name, name), city = COALESCE(excluded.city, city),
        country = COALESCE(excluded.country, country), category = COALESCE(excluded.category, category),
        map_item_id = COALESCE(excluded.map_item_id, map_item_id), updated_at = excluded.updated_at`,
   ).bind(n.key, str(n.name, 200), str(n.city, 120), str(n.country, 120), str(n.category, 80), str(n.map_item_id, 300), stamp)));
-  if (n > 0) await placesChanged(env);
 }
 
 // MARK: Journeys
@@ -612,13 +621,10 @@ export async function addJourneys(env: Env, journeys: CleanJourney[], now = new 
     `INSERT OR IGNORE INTO journeys (started_at, ended_at, start_lat, start_lng, end_lat, end_lng, distance_m, mode, points_json, source, source_key, created_at, utc_offset, local_date)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).bind(j.started_at, j.ended_at, j.start_lat, j.start_lng, j.end_lat, j.end_lng, j.distance_m, j.mode, j.points_json, j.source, j.source_key, stamp, j.utc_offset, j.local_date)));
-  if (added > 0) await placesChanged(env);
   return added;
 }
 
 /** You know how you travelled better than the motion sensor (a bus isn't a car). */
 export async function correctJourneyMode(env: Env, id: number, mode: string) {
-  const row = await env.DB.prepare("UPDATE journeys SET mode = ? WHERE id = ? RETURNING *").bind(mode, id).first();
-  if (row) await placesChanged(env);
-  return row;
+  return writePlace(env, env.DB.prepare("UPDATE journeys SET mode = ? WHERE id = ? RETURNING *").bind(mode, id));
 }

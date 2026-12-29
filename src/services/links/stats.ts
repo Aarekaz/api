@@ -1,6 +1,19 @@
 import type { Env } from "../../types/env";
+import { IN_READING_LIST } from "./store";
 
 // Reading over time, from reading_days (minutes per article per day).
+
+// Inbox and Practice share the same fallback. Even one tracked session
+// replaces the article estimate, including when it falls outside this window.
+export function earlierReadingQuery(DB: Env["DB"], since: string) {
+  return DB.prepare(
+    `SELECT substr(l.read_at, 1, 10) AS day, SUM(COALESCE(l.reading_minutes, 1)) AS minutes, COUNT(*) AS articles
+     FROM links l JOIN documents d ON d.id = l.document_id
+     WHERE d.deleted_at IS NULL AND l.read_at IS NOT NULL AND substr(l.read_at, 1, 10) >= ?
+       AND NOT EXISTS (SELECT 1 FROM reading_days r WHERE r.document_id = l.document_id)
+     GROUP BY day`,
+  ).bind(since);
+}
 
 /**
  * Reading over time: minutes and articles per day, finished per month, favourite
@@ -13,13 +26,7 @@ export async function readingStats(env: Env, since: string, day?: string) {
     env.DB.prepare(
       `SELECT day, SUM(minutes) AS minutes, COUNT(*) AS articles FROM reading_days WHERE day >= ? GROUP BY day`,
     ).bind(since),
-    env.DB.prepare(
-      `SELECT substr(l.read_at, 1, 10) AS day, SUM(COALESCE(l.reading_minutes, 1)) AS minutes, COUNT(*) AS articles
-       FROM links l JOIN documents d ON d.id = l.document_id
-       WHERE d.deleted_at IS NULL AND l.read_at IS NOT NULL AND substr(l.read_at, 1, 10) >= ?
-         AND NOT EXISTS (SELECT 1 FROM reading_days r WHERE r.document_id = l.document_id)
-       GROUP BY day`,
-    ).bind(since),
+    earlierReadingQuery(env.DB, since),
     env.DB.prepare(
       `SELECT substr(l.read_at, 1, 7) AS month, COUNT(*) AS count FROM links l JOIN documents d ON d.id = l.document_id
        WHERE d.deleted_at IS NULL AND l.read_at IS NOT NULL GROUP BY month ORDER BY month DESC LIMIT 24`,
@@ -34,7 +41,7 @@ export async function readingStats(env: Env, since: string, day?: string) {
       `SELECT COUNT(*) AS saved, SUM(CASE WHEN l.read_at IS NOT NULL THEN 1 ELSE 0 END) AS finished,
          SUM(CASE WHEN l.read_at IS NULL AND COALESCE(r.progress, 0) > 0.02 THEN 1 ELSE 0 END) AS reading
        FROM links l JOIN documents d ON d.id = l.document_id LEFT JOIN link_reading r ON r.document_id = l.document_id
-       WHERE d.deleted_at IS NULL`,
+       WHERE d.deleted_at IS NULL AND ${IN_READING_LIST}`,
     ),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM highlights`),
     ...(day ? [readingOnDayQuery(env, day)] : []),

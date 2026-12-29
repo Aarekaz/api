@@ -40,8 +40,10 @@ export const whoopBodyMeasurementSchema = z.object({
   max_heart_rate: z.number().int(),
 }).passthrough();
 
+// WHOOP cycle IDs are signed identifiers. Preserve the sign on every foreign key.
+export const whoopCycleID = z.number().int().safe().refine(id => id !== 0);
 export const whoopCycleSchema = z.object({
-  id: z.number().int().positive(),
+  id: whoopCycleID,
   user_id: z.number().int().positive(),
   start: whoopDateTime,
   end: whoopDateTime.nullish(),
@@ -53,7 +55,7 @@ export const whoopCycleSchema = z.object({
 
 export const whoopRecoverySchema = z.object({
   sleep_id: whoopUuid,
-  cycle_id: z.number().int().positive(),
+  cycle_id: whoopCycleID,
   user_id: z.number().int().positive(),
   created_at: whoopDateTime,
   updated_at: whoopDateTime,
@@ -62,7 +64,7 @@ export const whoopRecoverySchema = z.object({
 
 export const whoopSleepSchema = z.object({
   id: whoopUuid,
-  cycle_id: z.number().int().positive(),
+  cycle_id: whoopCycleID,
   user_id: z.number().int().positive(),
   start: whoopDateTime,
   end: whoopDateTime,

@@ -2,7 +2,8 @@
 
 The personal API at `api.anuragd.me`: a Cloudflare Worker (Hono) over D1, two R2
 buckets and a queue. It is the source of truth for the public website
-(`../anurag.me`, read-only) and the native apps (`../apple`, read/write).
+(`../anurag.me`, read-only) and the OS clients (`../os` for web and
+`../os/apple` for Mac and iPhone, read/write).
 
 ## The one rule: the website sees nothing change
 

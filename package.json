@@ -21,6 +21,7 @@
   "dependencies": {
     "@asteasolutions/zod-to-openapi": "^7.3.4",
     "hono": "^4.13.22",
+    "htmlparser2": "^10.1.0",
     "zod": "^3.25.76"
   },
   "devDependencies": {
