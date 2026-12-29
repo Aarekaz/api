@@ -2,6 +2,9 @@ import { choosePassage } from "./passage-choice";
 import { recall, type Candidate } from "./passage-recall";
 import { HttpError } from "../lib/http";
 import { keyOf } from "./discover/sources";
+import { unpack } from "./discover/features";
+import type { Env } from "../types/env";
+import { cosine, embedText } from "./semantic-index";
 
 // Private inference only. A quoted passage, imported clip or code sample isn't
 // evidence about the owner's voice. Treat each qualifying piece as one sample.
@@ -341,11 +344,17 @@ export async function privateTerms(db: D1Database, now = Date.now()) {
 
 // Resolve the revision, references, candidates and explicit feedback in a single
 // snapshot. Never send a draft to a model, or infer that a result is a citation.
-export async function writingPassages(db: D1Database, id: string, version: number, now = Date.now()) {
+export async function writingPassages(
+  db: D1Database,
+  id: string,
+  version: number,
+  now = Date.now(),
+  ai?: Env["AI"],
+) {
   const [page, marks, votes] = await db.batch([
     db
       .prepare(
-        `SELECT version,body,${linkedQuotes}
+        `SELECT version,title,body,${linkedQuotes}
       FROM documents d WHERE d.id=? AND ${privateDraft} AND d.source IS NULL`,
       )
       .bind(id),
@@ -371,7 +380,7 @@ export async function writingPassages(db: D1Database, id: string, version: numbe
       .bind(new Date(now).toISOString(), id, id),
     db.prepare(latestVotes),
   ]);
-  const draft = page.results[0] as (WritingSample & { version: number }) | undefined;
+  const draft = page.results[0] as (WritingSample & { version: number; title?: string }) | undefined;
   if (!draft) throw new HttpError(404, "Draft not found");
   if (draft.version !== version) throw new HttpError(409, "Draft changed");
   const allowed = permitted(votes.results as Vote[]);
@@ -379,13 +388,79 @@ export async function writingPassages(db: D1Database, id: string, version: numbe
     (m) =>
       allowed(m) && safeID.test(m.highlight_id) && safeID.test(m.document_id.replace(/^book:/, "")) && m.title.trim(),
   );
+  const original = originalProse([ownText({ ...draft, body: draft.body.slice(0, 12000) })])[0] ?? "";
+  const lexical: {
+    document_id: string;
+    highlight_id: string;
+    title: string;
+    text: string;
+    matched_terms: string[];
+    match_kind: "lexical" | "semantic";
+    similarity?: number;
+  }[] = recall(draft.body, original, eligible).map((item) => ({ ...item, match_kind: "lexical" as const }));
+
+  if (lexical.length < 3 && original.trim().length >= 24 && eligible.length > 0) {
+    try {
+      const candidateIds = eligible.map((e) => e.highlight_id);
+      const holes = candidateIds.map(() => "?").join(",");
+      const [draftVecRow, markVecRows] = await db.batch<{ source_id: string; vector: string }>([
+        db.prepare("SELECT source_id, vector FROM semantic_embeddings WHERE item_key = ?").bind(`doc:${id}`),
+        db
+          .prepare(`SELECT source_id, vector FROM semantic_embeddings WHERE item_key LIKE 'hl:%' AND source_id IN (${holes})`)
+          .bind(...candidateIds),
+      ]);
+      if (markVecRows.results?.length) {
+        let draftEncoded: string | null = draftVecRow.results?.[0]?.vector ?? null;
+        if (ai) {
+          const fresh = await embedText(ai, [draft.title ?? "", original].filter(Boolean).join("\n"));
+          if (fresh) draftEncoded = fresh;
+        }
+        if (draftEncoded) {
+          const draftVec = unpack(draftEncoded);
+          const vecById = new Map(markVecRows.results.map((r) => [r.source_id, r.vector]));
+          const full = draft.body.toLowerCase().replace(/\s+/g, " ").trim();
+          const seenDocs = new Set(lexical.map((i) => i.document_id));
+          const seenTexts = new Set(lexical.map((i) => i.text.toLowerCase().replace(/\s+/g, " ").trim()));
+          const scored = eligible.flatMap((item) => {
+            const encoded = vecById.get(item.highlight_id);
+            if (!encoded) return [];
+            const cleanText = item.text.toLowerCase().replace(/\s+/g, " ").trim();
+            if (!cleanText || full.includes(cleanText)) return [];
+            let score = 0;
+            try {
+              score = cosine(draftVec, unpack(encoded));
+            } catch {
+              return [];
+            }
+            return score >= 0.5 ? [{ item, score }] : [];
+          });
+          scored.sort((a, b) => b.score - a.score);
+          for (const { item, score } of scored) {
+            if (lexical.length >= 3) break;
+            const cleanText = item.text.toLowerCase().replace(/\s+/g, " ").trim();
+            if (seenDocs.has(item.document_id) || seenTexts.has(cleanText)) continue;
+            seenDocs.add(item.document_id);
+            seenTexts.add(cleanText);
+            lexical.push({
+              document_id: item.document_id,
+              highlight_id: item.highlight_id,
+              title: item.title,
+              text: item.text,
+              matched_terms: [],
+              match_kind: "semantic",
+              similarity: Math.round(score * 100) / 100,
+            });
+          }
+        }
+      }
+    } catch {
+      // Semantic enrichment is optional; keep lexical matches intact.
+    }
+  }
+
   return {
     version,
-    items: recall(
-      draft.body,
-      originalProse([ownText({ ...draft, body: draft.body.slice(0, 12000) })])[0] ?? "",
-      eligible,
-    ),
+    items: lexical,
   };
 }
 

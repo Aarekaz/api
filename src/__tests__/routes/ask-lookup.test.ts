@@ -1,7 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import intelligence from "../../routes/intelligence";
 import type { Env } from "../../types/env";
+import { clef, qwen } from "../../services/discover/features";
+import { syncSemanticIndex } from "../../services/semantic-index";
 import { testD1 } from "../helpers/d1";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function fixture() {
   const { db, DB } = testD1({ migrations: "all" });
@@ -171,6 +178,177 @@ describe("Ask lookup", () => {
       expect(shown.days[0].items.map((i) => `${i.kind}:${i.id}`)).toContain("journal:j1");
       expect(shown.days[0].items.map((i) => `${i.kind}:${i.id}`)).not.toContain("highlight:h-lock");
       expect(shown.days[0].items.map((i) => `${i.kind}:${i.id}`)).not.toContain("highlight:h-trail");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("indexes private library items semantically, enforces privacy exclusions, and synthesizes via Token Pass only", async () => {
+    const { db, DB } = testD1({ migrations: "all" });
+    try {
+      const time = "2026-12-10T12:00:00Z";
+      const run = (sql: string, ...args: unknown[]) => db.prepare(sql).run(...args);
+      run("INSERT INTO documents(id,kind,title,slug,body,visibility,created_at,updated_at) VALUES('note-1','note','Quiet ambition','note-1','Choosing calm depth over frantic velocity.','private',?,?)", time, time);
+      run("INSERT INTO documents(id,kind,title,slug,body,visibility,created_at,updated_at) VALUES('lock-1','note','Private lock','lock-1','Secret locked ambition manuscript.','locked',?,?)", time, time);
+      run("INSERT INTO documents(id,kind,title,slug,body,visibility,source,created_at,updated_at) VALUES('trail-1','link','Trail item','trail-1','Unsaved trial essay on ambition.','private','trail:xyz',?,?)", time, time);
+      run("INSERT INTO documents(id,kind,title,slug,body,visibility,created_at,updated_at) VALUES('j-1','journal','Journal','j-1','Tonight I reflected on contentment and ambition.','locked',?,?)", time, time);
+      run("INSERT INTO documents(id,kind,title,slug,body,visibility,created_at,updated_at) VALUES('link-1','link','Slow Craft','link-1','Working steadily without noise.','private',?,?)", time, time);
+      run("INSERT INTO links(document_id,url,site,excerpt) VALUES('link-1','https://example.org/craft','example.org','Steady craft')");
+      run("INSERT INTO books(id,title,author,format,file_key,file_size,sha256,added_at,updated_at) VALUES('book-1','Deep Work','Cal Newport','epub','b1',1,'sha1',?,?)", time, time);
+      run("INSERT INTO highlights(id,document_id,text,note,kind,created_at,updated_at) VALUES('hl-1','book:book-1','Focus requires subtracting distraction.','My own take on focus','highlight',?,?)", time, time);
+      run("INSERT INTO highlights(id,document_id,text,kind,created_at,updated_at) VALUES('bm-1','link-1','Bookmark on calm attention.','bookmark',?,?)", time, time);
+
+      const basis = (dim: number) => Array.from({ length: 1024 }, (_, i) => (i === dim ? 1 : 0));
+      const aiRun = vi.fn(async (model: string, input: Record<string, unknown>): Promise<unknown> => {
+        if (model === clef) {
+          return {
+            answers: {
+              example: { noul: 0.7 },
+              mechanism: { noul: 0.8 },
+              counterpoint: { noul: 0.4 },
+              reflection: { noul: 0.9 },
+            },
+          };
+        }
+        expect(model).toBe(qwen);
+        const text = String((input.text as string[])?.[0] ?? "").toLowerCase();
+        // Zero shared words between query "serene aspiration" and stored texts: both map to dim 0.
+        if (text.includes("serene") || text.includes("ambition") || text.includes("craft") || text.includes("focus") || text.includes("attention") || text.includes("deep work")) {
+          return { data: [basis(0)] };
+        }
+        return { data: [basis(1)] };
+      });
+
+      const env = { DB, AI: { run: aiRun }, OS_TOKEN_PASS_KEY: "tp-test" } as unknown as Env;
+      const first = await syncSemanticIndex(env, { limit: 20, classify: true, now: Date.parse(time) });
+      expect(first.indexed).toBe(6); // note-1, j-1, link-1, book-1, hl-1, bm-1 (excludes lock-1 and trail-1)
+      expect(first.remaining).toBe(0);
+      expect(first.classified).toBeGreaterThan(0);
+
+      // Re-running with unchanged content skips re-embedding.
+      const callsBefore = aiRun.mock.calls.length;
+      const second = await syncSemanticIndex(env, { limit: 20, classify: true, now: Date.parse(time) });
+      expect(second.indexed).toBe(0);
+      expect(aiRun.mock.calls.length).toBe(callsBefore);
+
+      // Locking note-1 prunes it on next sync.
+      run("UPDATE documents SET visibility='locked' WHERE id='note-1'");
+      const pruned = await syncSemanticIndex(env, { limit: 20, classify: true, now: Date.parse(time) });
+      expect(pruned.pruned).toBe(1);
+      run("UPDATE documents SET visibility='private' WHERE id='note-1'");
+      await syncSemanticIndex(env, { limit: 20, classify: true, now: Date.parse(time) });
+
+      // Synthesize answer via Vercel AI Gateway (Token Pass only), journal excluded when false.
+      const fetchMock = vi.fn(async () =>
+        Response.json({
+          choices: [{ message: { content: "You value calm depth [1] and highlighted subtracting distraction [2]." } }],
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      const res = await intelligence.request("/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q: "serene aspiration", journal: false, synthesize: true }),
+      }, env);
+      expect(res.status).toBe(200);
+      const data = await res.json() as {
+        results: { id: string }[];
+        highlights: { id: string }[];
+        books: { id: string }[];
+        semantic_matches: number;
+        answer: { text: string; provider: string; citations: { index: number }[] } | null;
+      };
+      expect(data.semantic_matches).toBeGreaterThan(0);
+      expect(data.results.map((r) => r.id)).toContain("note-1");
+      expect(data.results.map((r) => r.id)).not.toContain("j-1");
+      expect(data.results.map((r) => r.id)).not.toContain("lock-1");
+      expect(data.highlights.map((h) => h.id)).toEqual(expect.arrayContaining(["hl-1", "bm-1"]));
+      expect(data.books.map((b) => b.id)).toContain("book-1");
+      expect(data.answer?.provider).toBe("token-pass");
+      expect(data.answer?.citations.map((c) => c.index)).toEqual([1, 2]);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "https://ai-gateway.vercel.sh/v1/chat/completions",
+        expect.objectContaining({ redirect: "manual", body: expect.stringContaining('"only":["token-pass"]') }),
+      );
+      const sentBody = String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body);
+      expect(sentBody).not.toContain("Secret locked");
+      expect(sentBody).not.toContain("contentment and ambition");
+
+      // With journal: true, j-1 is allowed.
+      const withJournal = await intelligence.request("/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q: "serene aspiration", journal: true, synthesize: false }),
+      }, env);
+      const jData = await withJournal.json() as { results: { id: string }[] };
+      expect(jData.results.map((r) => r.id)).toContain("j-1");
+
+      // Gateway error degrades gracefully to answer: null without failing Ask.
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 403 }));
+      const degraded = await intelligence.request("/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ q: "serene aspiration", journal: false, synthesize: true }),
+      }, env);
+      expect(degraded.status).toBe(200);
+      expect(((await degraded.json()) as { answer: unknown }).answer).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("returns semantic writing passage matches without lexical overlap while respecting dismissedSources and less votes", async () => {
+    const { db, DB } = testD1({ migrations: "all" });
+    try {
+      const time = "2026-12-10T12:00:00Z";
+      const run = (sql: string, ...args: unknown[]) => db.prepare(sql).run(...args);
+      run(
+        "INSERT INTO documents(id,kind,title,slug,body,visibility,status,version,created_at,updated_at) VALUES('draft-1','writing','Slow Living','draft-1','A quiet meditation on serene aspiration and deliberate living.','private','draft',1,?,?)",
+        time, time,
+      );
+      run("INSERT INTO books(id,title,format,file_key,file_size,sha256,added_at,updated_at) VALUES('b1','Calm Book','epub','f1',1,'s1',?,?)", time, time);
+      run("INSERT INTO books(id,title,format,file_key,file_size,sha256,added_at,updated_at) VALUES('b2','Dismissed Book','epub','f2',1,'s2',?,?)", time, time);
+      run(
+        "INSERT INTO highlights(id,document_id,text,kind,created_at,updated_at) VALUES('h-sem','book:b1','Restoring balance demands patience and cutting noise.','highlight',?,?)",
+        time, time,
+      );
+      run(
+        "INSERT INTO highlights(id,document_id,text,kind,created_at,updated_at) VALUES('h-dis','book:b2','Patience unlocks steady creative endurance over years.','highlight',?,?)",
+        time, time,
+      );
+
+      const basis = (dim: number) => Array.from({ length: 1024 }, (_, i) => (i === dim ? 1 : 0));
+      const env = {
+        DB,
+        AI: {
+          run: vi.fn(async (model: string): Promise<unknown> =>
+            model === clef
+              ? { answers: { example: { noul: 0.5 }, mechanism: { noul: 0.5 }, counterpoint: { noul: 0.5 }, reflection: { noul: 0.5 } } }
+              : { data: [basis(0)] },
+          ),
+        },
+      } as unknown as Env;
+
+      await syncSemanticIndex(env, { limit: 20, classify: false, now: Date.parse(time) });
+
+      const first = await intelligence.request("/writing/draft-1?version=1", undefined, env);
+      expect(first.status).toBe(200);
+      const body1 = await first.json() as {
+        version: number;
+        items: { highlight_id: string; match_kind: string; matched_terms: string[]; similarity?: number }[];
+      };
+      expect(body1.items.map((i) => i.highlight_id)).toEqual(expect.arrayContaining(["h-sem", "h-dis"]));
+      expect(body1.items.every((i) => i.match_kind === "semantic" && i.matched_terms.length === 0 && (i.similarity ?? 0) >= 0.5)).toBe(true);
+
+      // Dismiss h-dis and verify it drops from semantic suggestions too.
+      run(
+        "UPDATE documents SET frontmatter_json=? WHERE id='draft-1'",
+        JSON.stringify({ dismissedSources: ["h-dis"] }),
+      );
+      const afterDismiss = await intelligence.request("/writing/draft-1?version=1", undefined, env);
+      const body2 = await afterDismiss.json() as { items: { highlight_id: string }[] };
+      expect(body2.items.map((i) => i.highlight_id)).toEqual(["h-sem"]);
     } finally {
       db.close();
     }

@@ -120,7 +120,17 @@ describe("Private signals", () => {
     vi.stubGlobal("fetch", network);
     expect((await send("intelligence/today?tz=UTC", undefined, "site")).status).toBe(403);
     expect((await send("intelligence/results", undefined, "site")).status).toBe(403);
+    expect((await send("intelligence/models", undefined, "site")).status).toBe(403);
+    expect((await send("intelligence/index", { limit: 1 }, "site")).status).toBe(403);
     expect((await send("intelligence/today?tz=Bad")).status).toBe(400);
+    const models = await send("intelligence/models");
+    expect(models.status).toBe(200);
+    expect(await models.json()).toMatchObject({
+      embedding_model: "@cf/qwen/qwen3-embedding-0.6b",
+      classifier_model: "@cf/cloudflare/clef-flash",
+      synthesis_configured: true,
+      workers_ai_configured: true,
+    });
     vi.spyOn(Date, "now").mockReturnValue(now - 1);
     const r = await send("intelligence/today?tz=America%2FNew_York");
     expect(r.headers.get("cache-control")).toContain("no-store");

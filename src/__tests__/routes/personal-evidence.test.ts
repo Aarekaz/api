@@ -100,6 +100,7 @@ describe("Source-grounded suggestions", () => {
       title: "Light",
       text: "Examples from street photography illustrate surprising effects.",
       matched_terms: ["street", "photography"],
+      match_kind: "lexical",
     });
     expect(JSON.stringify(json)).not.toMatch(/annotation|golden|example.org/);
     expect(changes()).toEqual(before);
@@ -235,9 +236,11 @@ describe("Ask source permissions", () => {
       results: [],
       highlights: [],
       links: [],
+      books: [],
       photos: [],
       places: [],
       days: [],
+      semantic_matches: 0,
     });
   });
 });

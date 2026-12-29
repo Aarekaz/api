@@ -6,6 +6,8 @@ import { authSecurity, openApiJsonRequestBody, openApiRegistry, structuredOkResp
 import { dayInZone } from "../utils/date";
 import { intelligence, results } from "../services/intelligence";
 import { askSources } from "../services/ask-sources";
+import { synthesizeAskAnswer } from "../services/ask-synthesis";
+import { semanticStatus, syncSemanticIndex } from "../services/semantic-index";
 import { writingPassages } from "../services/writing-signal";
 
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Private intelligence");
@@ -109,7 +111,9 @@ openApiRegistry.registerPath({
             highlight_id: z.string(),
             title: z.string(),
             text: z.string(),
-            matched_terms: z.array(z.string()).min(2).max(3),
+            matched_terms: z.array(z.string()).max(3),
+            match_kind: z.enum(["lexical", "semantic"]).optional(),
+            similarity: z.number().min(0).max(1).optional(),
           }),
         )
         .max(3),
@@ -120,13 +124,14 @@ app.get("/writing/:id", async (c) => {
   c.header("Cache-Control", "private, no-store");
   const { id } = parse(draft, c.req.param());
   const { version } = parse(revision, c.req.query());
-  return ok(c, await writingPassages(c.env.DB, id, version));
+  return ok(c, await writingPassages(c.env.DB, id, version, Date.now(), c.env.AI));
 });
 // The question can be sensitive. Keep it out of URLs and intermediary caches.
 const ask = z.object({
   q: z.string().trim().min(1).max(512),
   journal: z.boolean().default(false),
   tz: z.string().min(1).max(80).optional(),
+  synthesize: z.boolean().default(false),
 }).strict();
 openApiRegistry.registerPath({
   method: "post",
@@ -165,6 +170,29 @@ openApiRegistry.registerPath({
           excerpt: z.string(),
         }),
       ),
+      books: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          author: z.string().nullable(),
+          status: z.string(),
+        }),
+      ).optional(),
+      semantic_matches: z.number().int().nonnegative().optional(),
+      answer: z.object({
+        text: z.string(),
+        model: z.string(),
+        provider: z.enum(["token-pass"]),
+        citations: z.array(
+          z.object({
+            index: z.number().int().positive(),
+            kind: z.string(),
+            id: z.string(),
+            title: z.string(),
+            document_id: z.string().optional(),
+          }),
+        ),
+      }).nullable().optional(),
       photos: z.array(
         z.object({
           id: z.number().int(),
@@ -205,7 +233,83 @@ openApiRegistry.registerPath({
 });
 app.post("/ask", async (c) => {
   c.header("Cache-Control", "private, no-store");
-  const { q, journal, tz } = await body(c, ask);
-  return ok(c, await askSources(c.env, q, journal, tz));
+  const { q, journal, tz, synthesize } = await body(c, ask);
+  const retrieved = await askSources(c.env, q, journal, tz);
+  if (!synthesize) return ok(c, retrieved);
+  const answer = await synthesizeAskAnswer(c.env, q, retrieved);
+  return ok(c, { ...retrieved, answer });
 });
+
+const modelsResponse = z.object({
+  embedding_model: z.string(),
+  embedding_version: z.string(),
+  classifier_model: z.string(),
+  synthesis_model: z.string(),
+  synthesis_provider: z.string(),
+  synthesis_configured: z.boolean(),
+  workers_ai_configured: z.boolean(),
+  decision_model: z.string(),
+  index: z.object({
+    indexed: count,
+    eligible: count,
+    classified: count,
+    last_updated_at: z.string().nullable(),
+    by_kind: z.record(z.string(), count),
+  }),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/intelligence/models",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Configured hybrid intelligence models and private semantic index status",
+  responses: structuredOkResponses(modelsResponse),
+});
+
+app.get("/models", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  return ok(c, await semanticStatus(c.env));
+});
+
+const indexRequest = z.object({
+  limit: z.number().int().min(1).max(40).default(20),
+}).strict().optional();
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/index",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Incrementally index private notes, writing, journal, highlights, bookmarks, links, and books",
+  request: { body: openApiJsonRequestBody(indexRequest) },
+  responses: structuredOkResponses(
+    z.object({
+      indexed: count,
+      classified: count,
+      pruned: count,
+      remaining: count,
+      status: modelsResponse,
+    }),
+  ),
+});
+
+app.post("/index", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const raw = await c.req.text();
+  let parsed: { limit?: number } | undefined;
+  if (raw.trim()) {
+    let json: unknown;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      return fail(c, 400, "Invalid JSON body");
+    }
+    parsed = parse(indexRequest, json);
+  }
+  const result = await syncSemanticIndex(c.env, { limit: parsed?.limit ?? 20, classify: true });
+  const status = await semanticStatus(c.env);
+  return ok(c, { ...result, status });
+});
+
 export default app;

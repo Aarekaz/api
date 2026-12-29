@@ -2,6 +2,7 @@ import type { Env } from "../types/env";
 import { dayInZone, isDay, shiftDay } from "../utils/date";
 import { searchStatement } from "./documents";
 import { historyEvents } from "./history";
+import { semanticSearch } from "./semantic-index";
 
 // Web sends keywords. For a full question, keep words such as "I" and
 // "in" from counting as independent clues in unrelated passages.
@@ -125,6 +126,14 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
         AND (d.source IS NULL OR d.source NOT GLOB 'trail:*')
     ) WHERE hits>=?2 ORDER BY hits DESC,updated_at DESC,id LIMIT 8`,
     ).bind(args, minimum),
+    env.DB.prepare(
+      `SELECT id,title,author,status FROM (
+      SELECT id,title,author,status,updated_at,
+        ${matches("coalesce(title,'') || ' ' || coalesce(author,'')")} AS hits
+      FROM books
+      WHERE deleted_at IS NULL
+    ) WHERE hits>=?2 ORDER BY hits DESC,updated_at DESC,id LIMIT 6`,
+    ).bind(args, minimum),
   ];
 
   if (placePhotoTerms.length > 0) {
@@ -152,7 +161,10 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
   }
 
   const batchResults = await env.DB.batch<Record<string, unknown>>(statements);
-  const [documents, marks, links, photoRows, placeRows] = batchResults;
+  const semantic = env.AI
+    ? await semanticSearch(env, q, { journal, limit: 16, minScore: 0.42 }).catch(() => null)
+    : null;
+  const [documents, marks, links, bookRows, photoRows, placeRows] = batchResults;
   const photos = (photoRows?.results ?? []).map((p) => ({
     id: Number(p.id),
     title: typeof p.title === "string" ? p.title : null,
@@ -167,6 +179,91 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
     last_day: typeof p.last_day === "string" ? p.last_day : null,
     visits: Number(p.visits ?? 0),
   }));
+  const results = documents.results.map(({ id, kind, title, folder, updated_at, happened_at, snippet }) => ({
+    id: String(id),
+    kind: String(kind),
+    title: String(title ?? ""),
+    folder: String(folder ?? ""),
+    date: String(happened_at ?? updated_at ?? ""),
+    snippet: String(snippet ?? ""),
+  }));
+  const highlights = marks.results.map((r) => ({
+    id: String(r.id),
+    document_id: String(r.document_id),
+    title: String(r.title ?? ""),
+    highlight_kind: String(r.highlight_kind ?? "highlight"),
+    text: excerpt(r.text),
+    annotation: !!r.annotation,
+  }));
+  const linkList = links.results.map((r) => ({
+    id: String(r.id),
+    title: String(r.title ?? ""),
+    site: typeof r.site === "string" ? r.site : null,
+    excerpt: excerpt(r.excerpt),
+  }));
+  const books = (bookRows?.results ?? []).map((b) => ({
+    id: String(b.id),
+    title: String(b.title ?? ""),
+    author: typeof b.author === "string" ? b.author : null,
+    status: String(b.status ?? "unread"),
+  }));
+
+  let semanticMatches = 0;
+  if (semantic) {
+    const seenDocs = new Set(results.map((r) => r.id));
+    for (const doc of semantic.documents) {
+      if (doc.kind === "journal" && !journal) continue;
+      if (seenDocs.has(doc.id)) continue;
+      seenDocs.add(doc.id);
+      results.push({
+        id: doc.id,
+        kind: doc.kind,
+        title: doc.title,
+        folder: doc.folder,
+        date: doc.date,
+        snippet: doc.snippet,
+      });
+      semanticMatches += 1;
+    }
+    const seenMarks = new Set(highlights.map((h) => h.id));
+    for (const hl of semantic.highlights) {
+      if (seenMarks.has(hl.id)) continue;
+      seenMarks.add(hl.id);
+      highlights.push({
+        id: hl.id,
+        document_id: hl.document_id,
+        title: hl.title,
+        highlight_kind: hl.highlight_kind,
+        text: hl.text,
+        annotation: hl.annotation,
+      });
+      semanticMatches += 1;
+    }
+    const seenLinks = new Set(linkList.map((l) => l.id));
+    for (const link of semantic.links) {
+      if (seenLinks.has(link.id)) continue;
+      seenLinks.add(link.id);
+      linkList.push({
+        id: link.id,
+        title: link.title,
+        site: link.site,
+        excerpt: link.excerpt,
+      });
+      semanticMatches += 1;
+    }
+    const seenBooks = new Set(books.map((b) => b.id));
+    for (const book of semantic.books) {
+      if (seenBooks.has(book.id)) continue;
+      seenBooks.add(book.id);
+      books.push({
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        status: book.status,
+      });
+      semanticMatches += 1;
+    }
+  }
 
   const days: {
     date: string;
@@ -251,18 +348,13 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
   }
 
   return {
-    results: documents.results.map(({ id, kind, title, folder, updated_at, happened_at, snippet }) => ({
-      id,
-      kind,
-      title,
-      folder,
-      date: happened_at ?? updated_at,
-      snippet,
-    })),
-    highlights: marks.results.map((r) => ({ ...r, text: excerpt(r.text), annotation: !!r.annotation })),
-    links: links.results.map((r) => ({ ...r, excerpt: excerpt(r.excerpt) })),
+    results,
+    highlights,
+    links: linkList,
+    books,
     photos,
     places,
     days,
+    semantic_matches: semanticMatches,
   };
 }

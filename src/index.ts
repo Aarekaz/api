@@ -62,6 +62,7 @@ import historyRoute from "./routes/history";
 import practiceRoute from "./routes/practice";
 import intelligenceRoute from "./routes/intelligence";
 import { refreshInvitations } from "./services/brief-language";
+import { syncSemanticIndex } from "./services/semantic-index";
 import discoverRoute from "./routes/discover";
 import { refreshDiscover } from "./services/discover/sources";
 import continuityRoute from "./routes/continuity";
@@ -246,6 +247,9 @@ export default {
       handleScheduled(event, env),
       refreshInvitations(env, event.scheduledTime).catch(() => console.error("Practice language unavailable")),
       refreshDiscover(env, event.scheduledTime).catch(() => console.error("Publisher refresh failed")),
+      syncSemanticIndex(env, { limit: 20, classify: true, now: event.scheduledTime }).catch(() =>
+        console.error("Semantic index sync failed"),
+      ),
       syncAniList(env, event.scheduledTime).catch(reportAniListError),
       runArticleChecks(env, new Date(event.scheduledTime)).catch(() => console.error("Reader scheduler failed")),
     ]);
