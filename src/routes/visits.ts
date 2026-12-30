@@ -17,7 +17,7 @@ import {
   addJourneys, addSaved, addVisits, ANSWERS, chapters, cleanAnswer, cleanJourney, cleanSaved, cleanVisit, coordinates, correctJourneyMode, correctVisit,
   deleteSaved, flights, footprints, isDate, listAnswers, listJourneys, listPlaces, listSaved, listTrips, listVisits, offsetOf,
   onThisDay, PLACE_KEY, saveNames, setAnswer, str, TRAVEL_MODES, updateSaved, visitDay, visitDays, visitMonths, visitSources,
-  visitsAt, visitYears, type CleanJourney, type CleanVisit, type JourneyInput, type VisitInput,
+  visitsAt, VisitTimeError, visitYears, type CleanJourney, type CleanVisit, type JourneyInput, type VisitInput,
 } from "../services/places";
 import { isDay } from "../utils/date";
 
@@ -345,6 +345,7 @@ const savedPlace = z.object({
   id: z.number().int(),
   name: z.string(),
   kind: z.enum(["home", "work", "school", "gym", "other", "hidden"]),
+  privacy: z.enum(["normal", "sensitive", "hidden"]).optional(),
   latitude: z.number(),
   longitude: z.number(),
   radius_m: z.number().int().openapi({ description: "Everything within this many metres is this place (25 to 2000)" }),
@@ -359,6 +360,9 @@ const savedPlaceInput = z.object({
   name: z.string().min(1).max(120).openapi({ description: "What you call it: \"Home\", \"Mom's\"" }),
   kind: z.enum(["home", "work", "school", "gym", "other", "hidden"]).optional().openapi({
     description: "Default \"other\". \"hidden\" is somewhere that isn't a place (a road, a car park): its time doesn't count",
+  }),
+  privacy: z.enum(["normal", "sensitive", "hidden"]).optional().openapi({
+    description: "Default \"normal\". \"sensitive\" obscures/blurs the place name and marker; \"hidden\" hides it from views",
   }),
   latitude: z.number().min(-90).max(90).openapi({ description: "The centre" }),
   longitude: z.number().min(-180).max(180).openapi({ description: "The centre" }),
@@ -452,13 +456,15 @@ openApiRegistry.registerPath({
   method: "patch",
   path: "/v1/visits/{id}",
   tags: [TAG],
-  summary: "Correct a visit: hide it (it wasn't a visit), add a note, or move it to where you really were",
+  summary: "Correct a visit: hide it (it wasn't a visit), add a note, adjust times, or move it to where you really were",
   security: authSecurity,
   request: {
     params: z.object({ id: z.string() }),
     body: openApiJsonRequestBody(z.object({
       hidden: z.boolean().optional().openapi({ description: "true: it wasn't a visit; it leaves every view but stays stored. false brings it back" }),
       note: z.string().max(500).nullable().optional().openapi({ description: "Your note on the visit; null clears it" }),
+      arrived_at: z.string().optional().openapi({ description: "Adjusted arrival ISO time (recomputes local_date)" }),
+      departed_at: z.string().nullable().optional().openapi({ description: "Adjusted departure ISO time; null clears departure" }),
       move_to: z.object({ latitude: z.number(), longitude: z.number() }).optional().openapi({
         description: "Where you really were; the old spot is kept as the guess",
       }),
@@ -708,20 +714,43 @@ app.patch("/:id", async (c) => {
   try {
     const id = Number(c.req.param("id"));
     if (!Number.isInteger(id)) return fail(c, 400, "Invalid id");
-    const b = (await objectBody(c).catch(() => null)) as { hidden?: unknown; note?: unknown; move_to?: { latitude?: unknown; longitude?: unknown } } | null;
-    if (!b) return fail(c, 400, "Send hidden, note or move_to");
+    const b = (await objectBody(c).catch(() => null)) as {
+      hidden?: unknown;
+      note?: unknown;
+      arrived_at?: unknown;
+      departed_at?: unknown;
+      move_to?: { latitude?: unknown; longitude?: unknown };
+    } | null;
+    if (!b) return fail(c, 400, "Send hidden, note, arrived_at, departed_at or move_to");
     let moveTo: { latitude: number; longitude: number } | undefined;
     if (b.move_to) {
       const point = coordinates(b.move_to);
       if (!point) return fail(c, 400, "move_to needs latitude and longitude");
       moveTo = point;
     }
+    let arrivedAt: string | undefined;
+    if (b.arrived_at !== undefined) {
+      if (!isDate(b.arrived_at)) return fail(c, 400, "arrived_at must be a valid ISO date");
+      arrivedAt = new Date(b.arrived_at as string).toISOString();
+    }
+    let departedAt: string | null | undefined;
+    if (b.departed_at !== undefined) {
+      if (b.departed_at === null) departedAt = null;
+      else if (!isDate(b.departed_at)) return fail(c, 400, "departed_at must be a valid ISO date or null");
+      else departedAt = new Date(b.departed_at as string).toISOString();
+    }
+    if (arrivedAt && departedAt && departedAt < arrivedAt) {
+      return fail(c, 400, "departed_at must not be before arrived_at");
+    }
     const hidden = typeof b.hidden === "boolean" ? b.hidden : undefined;
     const note = b.note !== undefined ? str(b.note, 500) : undefined;
-    if (hidden === undefined && note === undefined && !moveTo) return fail(c, 400, "Nothing to change");
-    const row = await correctVisit(c.env, id, { hidden, note, moveTo });
+    if (hidden === undefined && note === undefined && !moveTo && arrivedAt === undefined && departedAt === undefined) {
+      return fail(c, 400, "Nothing to change");
+    }
+    const row = await correctVisit(c.env, id, { hidden, note, moveTo, arrivedAt, departedAt });
     return row ? ok(c, row) : fail(c, 404, "Not found");
   } catch (error) {
+    if (error instanceof VisitTimeError) return fail(c, 400, error.message);
     return failWith(c, error, "Visit request");
   }
 });

@@ -7,7 +7,7 @@ import visitsRoute from "../../routes/visits";
 function setup(options: { versions?: boolean } = {}) {
   const { db, DB } = testD1({
     migrations: ["0007_location", "0027_visits", "0028_place_names", "0029_journeys", "0032_place_categories", "0039_saved_places", "0040_saved_place_notes",
-      "0041_visit_guess", "0042_utc_offset", "0043_recorded_departure", "0044_visit_corrections", "0046_data_versions", "0048_local_date", "0061_place_answers"],
+      "0041_visit_guess", "0042_utc_offset", "0043_recorded_departure", "0044_visit_corrections", "0046_data_versions", "0048_local_date", "0061_place_answers", "0075_saved_place_privacy"],
     sql: "ALTER TABLE location_history ADD COLUMN updated_at TEXT",
   });
   if (options.versions === false) db.exec("DROP TABLE data_versions");

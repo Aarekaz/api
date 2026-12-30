@@ -109,6 +109,7 @@ export const TRAVEL_MODES = ["walking", "running", "cycling", "in passenger vehi
 
 // Places you define: a centre and a radius (see services/chapters.ts applySaved).
 const KINDS = ["home", "work", "school", "gym", "other", "hidden"];
+export const PRIVACY_LEVELS = ["normal", "sensitive", "hidden"] as const;
 const month = (v: unknown) => (typeof v === "string" && /^\d{4}-\d{2}(-\d{2})?$/.test(v) ? v.slice(0, 7) : null);
 
 /** A saved place from a request body; `partial` for a change, where missing fields stay. */
@@ -116,6 +117,12 @@ export function cleanSaved(b: Record<string, unknown>, partial = false) {
   const out: Record<string, unknown> = {};
   if (b.name !== undefined || !partial) { const n = str(b.name, 120); if (!n) return null; out.name = n; }
   if (b.kind !== undefined || !partial) out.kind = KINDS.includes(String(b.kind)) ? String(b.kind) : "other";
+  if (b.privacy !== undefined) {
+    if (!(PRIVACY_LEVELS as readonly string[]).includes(String(b.privacy))) return null;
+    out.privacy = String(b.privacy);
+  } else if (!partial) {
+    out.privacy = out.kind === "hidden" ? "hidden" : "normal";
+  }
   for (const [k, lo, hi] of [["latitude", -90, 90], ["longitude", -180, 180]] as const) {
     if (b[k] === undefined && partial) continue;
     const v = num(b[k]);
@@ -230,7 +237,15 @@ export async function addVisits(env: Env, visits: CleanVisit[], now = new Date()
   return added;
 }
 
-export interface VisitCorrection { hidden?: boolean; note?: string | null; moveTo?: { latitude: number; longitude: number } }
+export class VisitTimeError extends Error {}
+
+export interface VisitCorrection {
+  hidden?: boolean;
+  note?: string | null;
+  moveTo?: { latitude: number; longitude: number };
+  arrivedAt?: string;
+  departedAt?: string | null;
+}
 
 /** Your corrections on a visit. Hidden visits leave every view but stay; a moved visit keeps its old spot as the guess. */
 export async function correctVisit(env: Env, id: number, change: VisitCorrection, now = new Date()) {
@@ -241,6 +256,25 @@ export async function correctVisit(env: Env, id: number, change: VisitCorrection
   if (change.moveTo) {
     sets.push("guess_latitude = COALESCE(guess_latitude, latitude)", "guess_longitude = COALESCE(guess_longitude, longitude)", "latitude = ?", "longitude = ?");
     args.push(change.moveTo.latitude, change.moveTo.longitude);
+  }
+  if (change.arrivedAt !== undefined || change.departedAt !== undefined) {
+    const existing = await env.DB.prepare("SELECT arrived_at, departed_at, utc_offset FROM visits WHERE id = ?")
+      .bind(id)
+      .first<{ arrived_at: string; departed_at: string | null; utc_offset: number | null }>();
+    if (!existing) return null;
+    const nextArrived = change.arrivedAt ?? existing.arrived_at;
+    const nextDeparted = change.departedAt !== undefined ? change.departedAt : existing.departed_at;
+    if (nextDeparted && nextDeparted < nextArrived) {
+      throw new VisitTimeError("departed_at must not be before arrived_at");
+    }
+    if (change.arrivedAt !== undefined) {
+      sets.push("arrived_at = ?", "local_date = ?");
+      args.push(nextArrived, localDate(nextArrived, existing.utc_offset));
+    }
+    if (change.departedAt !== undefined) {
+      sets.push("departed_at = ?");
+      args.push(nextDeparted);
+    }
   }
   if (!sets.length) return null;
   return writePlace(env, env.DB.prepare(`UPDATE visits SET ${sets.join(", ")} WHERE id = ? RETURNING *`).bind(...args, id));
@@ -568,10 +602,11 @@ export async function listSaved(env: Env) {
 
 export async function addSaved(env: Env, p: Record<string, unknown>, now = new Date()) {
   const stamp = now.toISOString();
+  const privacy = typeof p.privacy === "string" ? p.privacy : (p.kind === "hidden" ? "hidden" : "normal");
   return writePlace(env, env.DB.prepare(
-    `INSERT INTO saved_places (name, kind, latitude, longitude, radius_m, address, starts_on, ends_on, note, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-  ).bind(p.name, p.kind, p.latitude, p.longitude, p.radius_m, p.address ?? null, p.starts_on ?? null, p.ends_on ?? null, p.note ?? null, stamp, stamp));
+    `INSERT INTO saved_places (name, kind, privacy, latitude, longitude, radius_m, address, starts_on, ends_on, note, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+  ).bind(p.name, p.kind, privacy, p.latitude, p.longitude, p.radius_m, p.address ?? null, p.starts_on ?? null, p.ends_on ?? null, p.note ?? null, stamp, stamp));
 }
 
 export async function updateSaved(env: Env, id: number, p: Record<string, unknown>, now = new Date()) {

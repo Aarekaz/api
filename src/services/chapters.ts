@@ -12,7 +12,7 @@ export type MonthPlace = {
 export type MonthCount = { mo: string; n: number };
 /** A place you defined: everything inside the circle, in its months, is this place. */
 export type SavedPlace = {
-  id: number; name: string; kind: string; latitude: number; longitude: number; radius_m: number;
+  id: number; name: string; kind: string; privacy?: string; latitude: number; longitude: number; radius_m: number;
   starts_on: string | null; ends_on: string | null;
 };
 
@@ -29,8 +29,8 @@ export function applySaved(rows: MonthPlace[], saved: SavedPlace[]): MonthPlace[
     const p = saved
       .filter((s) => savedCovers(s, r.mo) && km(r, { lat: s.latitude, lng: s.longitude }) * 1000 <= s.radius_m)
       .sort((a, b) => a.radius_m - b.radius_m)[0];
-    // A place you marked as not a place (a road, a car park): its time doesn't count.
-    if (p?.kind === "hidden") continue;
+    // A place you marked as not a place (a road, a car park) or hidden: its time doesn't count.
+    if (p?.kind === "hidden" || p?.privacy === "hidden") continue;
     const row = p ? { ...r, key: `saved:${p.id}`, name: p.name, lat: p.latitude, lng: p.longitude, saved: p.kind } : r;
     const id = `${row.mo}|${row.key}`;
     const into = merged.get(id);
