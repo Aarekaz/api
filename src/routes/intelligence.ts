@@ -8,6 +8,7 @@ import { intelligence, results } from "../services/intelligence";
 import { askSources } from "../services/ask-sources";
 import { synthesizeAskAnswer } from "../services/ask-synthesis";
 import { semanticStatus, syncSemanticIndex } from "../services/semantic-index";
+import { ideaThreads } from "../services/idea-threads";
 import { resonateWithPage } from "../services/resonate";
 import { writingPassages } from "../services/writing-signal";
 
@@ -24,6 +25,17 @@ const summary = z.object({
       source: z.enum(["token-pass", "template"]),
       lead: z.string().max(110).optional(),
       related: z.object({ document_id: z.string(), highlight_id: z.string() }).optional(),
+      thread: z
+        .object({
+          id: z.string(),
+          title: z.string(),
+          source_count: count,
+          passage_count: count,
+          status: z.enum(["unwritten", "in_draft", "written"]),
+          has_tension: z.boolean(),
+          highlight_ids: z.array(z.string()),
+        })
+        .optional(),
       context: z
         .union([
           z.object({ document_id: z.string(), highlight_id: z.string(), draft_id: z.string().optional() }),
@@ -169,6 +181,7 @@ openApiRegistry.registerPath({
           highlight_kind: z.string(),
           text: z.string(),
           annotation: z.boolean(),
+          stance: z.string().nullable().optional(),
         }),
       ),
       links: z.array(
@@ -188,6 +201,17 @@ openApiRegistry.registerPath({
         }),
       ).optional(),
       semantic_matches: z.number().int().nonnegative().optional(),
+      threads: z.array(
+        z.object({
+          id: z.string(),
+          title: z.string(),
+          question: z.string(),
+          status: z.enum(["unwritten", "in_draft", "written"]),
+          has_tension: z.boolean(),
+          source_count: count,
+          passage_count: count,
+        }),
+      ).optional(),
       answer: z.object({
         text: z.string(),
         model: z.string(),
@@ -366,6 +390,83 @@ app.post("/index", async (c) => {
   const result = await syncSemanticIndex(c.env, { limit: parsed?.limit ?? 20, classify: true });
   const status = await semanticStatus(c.env);
   return ok(c, { ...result, status });
+});
+
+const threadsQuery = z.object({
+  status: z.enum(["all", "unwritten", "in_draft", "written"]).default("all"),
+  tension: z.enum(["true", "false"]).optional(),
+  limit: z.coerce.number().int().min(1).max(24).default(12),
+});
+
+const ideaThreadSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  question: z.string(),
+  status: z.enum(["unwritten", "in_draft", "written"]),
+  has_tension: z.boolean(),
+  source_count: count,
+  passage_count: count,
+  span_days: count,
+  earliest_at: z.string(),
+  latest_at: z.string(),
+  stances: z.object({ agree: count, disagree: count, question: count, evidence: count }),
+  shared_terms: z.array(z.string()),
+  label_source: z.enum(["algorithm", "token-pass"]),
+  linked_writing: z.object({
+    id: z.string(),
+    title: z.string(),
+    status: z.string(),
+    match_kind: z.enum(["linked", "semantic"]),
+    similarity: z.number().optional(),
+  }).nullable(),
+  passages: z.array(
+    z.object({
+      id: z.string(),
+      document_id: z.string(),
+      title: z.string(),
+      source_kind: z.enum(["book", "link", "note"]),
+      site: z.string().nullable(),
+      text: z.string(),
+      note: z.string().nullable(),
+      stance: z.string().nullable(),
+      created_at: z.string(),
+      similarity: z.number(),
+    }),
+  ),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/intelligence/threads",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Recurring cross-source idea threads clustered from private embeddings, with unwritten status and stance tension",
+  request: { query: threadsQuery },
+  responses: structuredOkResponses(
+    z.object({
+      threads: z.array(ideaThreadSchema),
+      summary: z.object({
+        total: count,
+        unwritten: count,
+        in_draft: count,
+        written: count,
+        with_tension: count,
+        indexed_highlights: count,
+      }),
+      model: z.string(),
+    }),
+  ),
+});
+
+app.get("/threads", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const { status, tension, limit } = parse(threadsQuery, c.req.query());
+  return ok(c, await ideaThreads(c.env, {
+    status,
+    tension: tension === "true" ? true : undefined,
+    limit,
+    label: true,
+  }));
 });
 
 export default app;

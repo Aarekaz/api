@@ -3,7 +3,24 @@ import { briefModel } from "./brief-language";
 
 export type AskEvidencePayload = {
   results: { id: string; kind: string; title: string; folder: string; date: string; snippet: string }[];
-  highlights: { id: string; document_id: string; title: string; highlight_kind: string; text: string; annotation: boolean }[];
+  highlights: {
+    id: string;
+    document_id: string;
+    title: string;
+    highlight_kind: string;
+    text: string;
+    annotation: boolean;
+    stance?: string | null;
+  }[];
+  threads?: {
+    id: string;
+    title: string;
+    question: string;
+    status: string;
+    has_tension: boolean;
+    source_count: number;
+    passage_count: number;
+  }[];
   links: { id: string; title: string; site: string | null; excerpt: string }[];
   books?: { id: string; title: string; author: string | null; status: string }[];
   photos?: { id: number; title: string | null; location: string | null; description: string | null; shot_at: string | null }[];
@@ -84,7 +101,28 @@ function buildEvidence(sources: AskEvidencePayload): { lines: string[]; refs: As
       `${label} "${doc.title || "Untitled"}" (${doc.date.slice(0, 10)}): ${doc.snippet}`,
     );
   }
+  for (const thread of sources.threads ?? []) {
+    const flags = [
+      thread.status === "unwritten" ? "unwritten" : thread.status === "in_draft" ? "in draft" : "written",
+      `${thread.source_count} sources`,
+      `${thread.passage_count} passages`,
+      thread.has_tension ? "tension" : "",
+    ].filter(Boolean).join(", ");
+    push(
+      { kind: "thread", id: thread.id, title: thread.title },
+      `Recurring Idea Thread "${thread.title}" (${flags}): ${thread.question}`,
+    );
+  }
   for (const hl of sources.highlights) {
+    const stancePrefix = hl.stance === "disagree"
+      ? "[Owner disagreed] "
+      : hl.stance === "question"
+        ? "[Owner questioned] "
+        : hl.stance === "agree"
+          ? "[Owner agreed] "
+          : hl.stance === "evidence"
+            ? "[Example/evidence] "
+            : "";
     const label = hl.annotation
       ? "Your annotation on a highlight"
       : hl.highlight_kind === "bookmark"
@@ -92,7 +130,7 @@ function buildEvidence(sources: AskEvidencePayload): { lines: string[]; refs: As
         : "Highlight from another author";
     push(
       { kind: hl.highlight_kind, id: hl.id, title: hl.title || label, document_id: hl.document_id },
-      `${label} in "${hl.title || "Saved source"}": ${hl.text}`,
+      `${stancePrefix}${label} in "${hl.title || "Saved source"}": ${hl.text}`,
     );
   }
   for (const link of sources.links) {

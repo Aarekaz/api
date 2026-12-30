@@ -2,6 +2,7 @@ import type { Env } from "../types/env";
 import { dayInZone, isDay, shiftDay } from "../utils/date";
 import { searchStatement } from "./documents";
 import { historyEvents } from "./history";
+import { ideaThreads, type IdeaThread } from "./idea-threads";
 import { semanticSearch } from "./semantic-index";
 
 // Web sends keywords. For a full question, keep words such as "I" and
@@ -15,6 +16,7 @@ const memoryFraming = new Set(
     "reading read book books article articles note notes journal wrote written").split(" "),
 );
 const memorySignal = /\b(day|took|photo|photos|picture|pictures|taken|visited|went|place|places|trip)\b/i;
+const thinkingSignal = /\b(repeatedly|recurring|themes?|threads?|never written|haven['’]?t written|unwritten|keep highlighting|disagree|pushback|tension|contradict)\b/i;
 
 function lookupTerms(q: string) {
   let words = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
@@ -187,7 +189,15 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
     date: String(happened_at ?? updated_at ?? ""),
     snippet: String(snippet ?? ""),
   }));
-  const highlights = marks.results.map((r) => ({
+  const highlights: {
+    id: string;
+    document_id: string;
+    title: string;
+    highlight_kind: string;
+    text: string;
+    annotation: boolean;
+    stance?: string | null;
+  }[] = marks.results.map((r) => ({
     id: String(r.id),
     document_id: String(r.document_id),
     title: String(r.title ?? ""),
@@ -236,6 +246,7 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
         highlight_kind: hl.highlight_kind,
         text: hl.text,
         annotation: hl.annotation,
+        stance: hl.stance ?? null,
       });
       semanticMatches += 1;
     }
@@ -347,6 +358,37 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
     }
   }
 
+  let threads: IdeaThread[] = [];
+  if (thinkingSignal.test(q)) {
+    const wantsUnwritten = /\b(never written|haven['’]?t written|unwritten)\b/i.test(q);
+    const wantsTension = /\b(disagree|pushback|tension|contradict)\b/i.test(q);
+    const found = await ideaThreads(env, {
+      status: wantsUnwritten ? "unwritten" : "all",
+      tension: wantsTension ? true : undefined,
+      limit: 6,
+      label: false,
+    }).catch(() => null);
+    if (found?.threads.length) {
+      threads = found.threads;
+      const seenMarks = new Set(highlights.map((h) => h.id));
+      for (const thread of threads) {
+        for (const p of thread.passages.slice(0, 3)) {
+          if (seenMarks.has(p.id)) continue;
+          seenMarks.add(p.id);
+          highlights.push({
+            id: p.id,
+            document_id: p.document_id,
+            title: p.title,
+            highlight_kind: "highlight",
+            text: p.text,
+            annotation: Boolean(p.note),
+            stance: p.stance,
+          });
+        }
+      }
+    }
+  }
+
   return {
     results,
     highlights,
@@ -355,6 +397,7 @@ export async function askSources(env: Env, q: string, journal: boolean, tz?: str
     photos,
     places,
     days,
+    ...(threads.length ? { threads } : {}),
     semantic_matches: semanticMatches,
   };
 }

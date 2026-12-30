@@ -33,6 +33,9 @@ const LocatorField = z.unknown().openapi({
 const KindField = z.enum(["highlight", "note", "bookmark"]).nullish().openapi({
   description: "What the mark is: highlight (default), note or bookmark. Answered as highlight_kind",
 });
+const StanceField = z.enum(["agree", "disagree", "question", "evidence"]).nullish().openapi({
+  description: "Your private stance on the passage: agree, disagree, question or evidence; null clears it. Never published",
+});
 
 const CreateHighlight = z.object({
   document_id: z.string().trim().min(1).max(64).openapi({
@@ -49,6 +52,7 @@ const CreateHighlight = z.object({
   color: ColorField,
   locator: LocatorField,
   kind: KindField,
+  stance: StanceField,
   created_at: z.string().datetime({ offset: true }).optional().openapi({
     description: "When it was made, for imports from another reader (default now)",
   }),
@@ -64,6 +68,7 @@ const UpdateHighlight = z.object({
   color: ColorField,
   locator: LocatorField,
   kind: KindField,
+  stance: StanceField,
   published: z.boolean().optional().openapi({
     description: "true puts this passage on anuragd.me under its published link or book. Books need a published shelf_item_id first. Private by default. "
       + "Only the owner sends true, after a two-step confirm; agents never do. Never the note. Bookmarks and note-only marks can't be published",
@@ -86,6 +91,7 @@ const highlightSchema = z.object({
   kind: z.union([documentKindSchema, z.literal("book")]).optional().openapi({ description: "The kind of document it is in; book for a book" }),
   locator: z.object({}).passthrough().nullable().optional().openapi({ description: "Where it is in a book, as the app wrote it; null for an article's" }),
   highlight_kind: z.enum(["highlight", "note", "bookmark"]).optional().openapi({ description: "The mark's own kind (sent as kind)" }),
+  stance: z.enum(["agree", "disagree", "question", "evidence"]).nullable().optional().openapi({ description: "Strictly private stance on the passage" }),
   published: z.boolean().optional().openapi({ description: "Visible through /v1/site/highlights or /v1/site/book-highlights only while its parent is published too" }),
   url: z.string().nullable().optional().openapi({ description: "Set when the document is a saved link" }),
   site: z.string().nullable().optional(),

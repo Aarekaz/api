@@ -13,6 +13,7 @@ import {
   writtenDraft,
 } from "./writing-signal";
 import { phrase } from "./brief-language";
+import { ideaThreads } from "./idea-threads";
 
 // Count one start per writing day. A burst of autosaves isn't a habit.
 // Abstain on a tie or diffuse evidence. Do not move a chosen reminder.
@@ -88,9 +89,48 @@ export async function intelligence(env: Env, tz: string, now = Date.now()) {
   }
   const action = intent === "passage" ? "write" : intent === "explain" ? "speak" : intent;
   const exercise = intent === "passage" && choice ? choice.reason : intent;
+  let threadHint: {
+    id: string;
+    title: string;
+    source_count: number;
+    passage_count: number;
+    status: "unwritten" | "in_draft" | "written";
+    has_tension: boolean;
+    highlight_ids: string[];
+  } | undefined;
+  let lead = action ? practiceBrief(practice, day, action, measured) : undefined;
+
+  if (action === "write") {
+    const unwritten = await ideaThreads(env, { status: "unwritten", limit: 6, label: false }).catch(() => null);
+    if (unwritten?.threads.length) {
+      const targetId = context && "highlight_id" in context ? context.highlight_id : undefined;
+      const matched =
+        (targetId ? unwritten.threads.find((t) => t.passages.some((p) => p.id === targetId)) : undefined) ??
+        (exercise === "passage" || exercise === "write" ? unwritten.threads[0] : undefined);
+      if (matched) {
+        threadHint = {
+          id: matched.id,
+          title: matched.title,
+          source_count: matched.source_count,
+          passage_count: matched.passage_count,
+          status: matched.status,
+          has_tension: matched.has_tension,
+          highlight_ids: matched.passages.map((p) => p.id),
+        };
+        const tensionWord = matched.has_tension ? " · tension" : "";
+        const nextLead = `Recurring idea · ${matched.source_count} sources · unwritten${tensionWord}`;
+        if (nextLead.length <= 110) lead = nextLead;
+        if (!context && matched.passages[0]) {
+          context = { document_id: matched.passages[0].document_id, highlight_id: matched.passages[0].id };
+        }
+      }
+    }
+  }
+
   const focus = action && exercise ? {
     action, ...(await phrase(env, exercise, now)), context,
-    lead: practiceBrief(practice, day, action, measured),
+    lead,
+    ...(threadHint ? { thread: threadHint } : {}),
     ...(exercise === "compare" && choice?.related ? { related: choice.related } : {}),
   } : null;
   return {

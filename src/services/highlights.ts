@@ -10,6 +10,9 @@ import { publicBook } from "./public-book-passages";
 export const HIGHLIGHT_KINDS = ["highlight", "note", "bookmark"] as const;
 export type HighlightKind = typeof HIGHLIGHT_KINDS[number];
 
+export const HIGHLIGHT_STANCES = ["agree", "disagree", "question", "evidence"] as const;
+export type HighlightStance = typeof HIGHLIGHT_STANCES[number];
+
 /** A book's highlights are filed under this document id. */
 export const BOOK_DOCUMENT_PREFIX = "book:";
 
@@ -21,6 +24,8 @@ export interface HighlightRow {
   locator?: string | null; highlight_kind?: string | null;
   // Present once migration 0065 is applied: 1 when the owner put it on anuragd.me.
   published?: number | null;
+  // Present once migration 0076 is applied: strictly private reading stance.
+  stance?: string | null;
 }
 
 function parseLocator(raw: string | null | undefined): unknown {
@@ -35,6 +40,7 @@ export function presentHighlight(row: HighlightRow) {
     ...(row.title !== undefined ? { title: row.title, kind: row.kind, url: row.url ?? null, site: row.site ?? null } : {}),
     ...("highlight_kind" in row ? { locator: parseLocator(row.locator), highlight_kind: row.highlight_kind ?? "highlight" } : {}),
     ...("published" in row ? { published: row.published === 1 } : {}),
+    ...("stance" in row ? { stance: row.stance ?? null } : {}),
   };
 }
 
@@ -49,8 +55,9 @@ const LEGACY_VISIBLE = "h.deleted_at IS NULL AND d.deleted_at IS NULL";
 // highlight reply has always been the kind of document it is in (link, note…),
 // and a book's highlights say "book" there.
 const PUBLISHED_COLUMN = ", h.published";
+const STANCE_COLUMN = ", h.stance";
 const SELECT = `SELECT h.id, h.document_id, h.text, h.prefix, h.suffix, h.note, h.color, h.created_at, h.updated_at, h.deleted_at,
-  h.locator, h.kind AS highlight_kind${PUBLISHED_COLUMN},
+  h.locator, h.kind AS highlight_kind${PUBLISHED_COLUMN}${STANCE_COLUMN},
   COALESCE(d.title, b.title) AS title, CASE WHEN b.id IS NOT NULL THEN 'book' ELSE d.kind END AS kind, l.url, l.site
   FROM highlights h
   LEFT JOIN documents d ON d.id = h.document_id
@@ -62,10 +69,23 @@ const beforeBooks = (error: unknown) => error instanceof Error && /no such (tabl
 
 const beforeSiteReading = (error: unknown) => error instanceof Error && /no such column: (h\.)?published/i.test(error.message);
 
-/** Runs the read with the books-aware query (without `published` while 0065 isn't applied), or the old one while 0064 isn't. */
+const beforeStance = (error: unknown) => error instanceof Error && /no such column: (h\.)?stance/i.test(error.message);
+
+/** Runs the read with stance (0076), published (0065), books (0064), or legacy schema. */
 async function read<T>(run: (select: string, visible: string) => Promise<T>): Promise<T> {
   try {
     return await run(SELECT, VISIBLE);
+  } catch (error) {
+    if (beforeStance(error)) return read076(run);
+    if (beforeSiteReading(error)) return read065(run);
+    if (!beforeBooks(error)) throw error;
+    return run(LEGACY_SELECT, LEGACY_VISIBLE);
+  }
+}
+
+async function read076<T>(run: (select: string, visible: string) => Promise<T>): Promise<T> {
+  try {
+    return await run(SELECT.replace(STANCE_COLUMN, ""), VISIBLE);
   } catch (error) {
     if (beforeSiteReading(error)) return read065(run);
     if (!beforeBooks(error)) throw error;
@@ -75,7 +95,7 @@ async function read<T>(run: (select: string, visible: string) => Promise<T>): Pr
 
 async function read065<T>(run: (select: string, visible: string) => Promise<T>): Promise<T> {
   try {
-    return await run(SELECT.replace(PUBLISHED_COLUMN, ""), VISIBLE);
+    return await run(SELECT.replace(PUBLISHED_COLUMN, "").replace(STANCE_COLUMN, ""), VISIBLE);
   } catch (error) {
     if (!beforeBooks(error)) throw error;
     return run(LEGACY_SELECT, LEGACY_VISIBLE);
@@ -109,6 +129,25 @@ function kindOf(value: unknown): HighlightKind | null {
     throw new DocumentError("kind must be highlight, note or bookmark", 400);
   }
   return value as HighlightKind;
+}
+
+export function stanceOf(value: unknown, locator?: unknown): HighlightStance | null {
+  if (value !== undefined) {
+    if (value === null) return null;
+    if (typeof value !== "string" || !(HIGHLIGHT_STANCES as readonly string[]).includes(value)) {
+      throw new DocumentError("stance must be agree, disagree, question or evidence", 400);
+    }
+    return value as HighlightStance;
+  }
+  if (locator && typeof locator === "object" && !Array.isArray(locator)) {
+    const raw = (locator as Record<string, unknown>).stance;
+    if (raw === "pushback") return "disagree";
+    if (raw === "evidence") return "evidence";
+    if (typeof raw === "string" && (HIGHLIGHT_STANCES as readonly string[]).includes(raw)) {
+      return raw as HighlightStance;
+    }
+  }
+  return null;
 }
 
 /** Highlights newest first: `limit + 1` of them, so the caller can tell another page follows. `after` is the last page's [created_at, id]. */
@@ -145,6 +184,7 @@ export async function createHighlight(env: Env, input: Record<string, unknown>, 
   const documentId = text(input.document_id, "document_id", 64, true)!;
   const kind = kindOf(input.kind);
   const locator = locatorText(input.locator);
+  const stance = stanceOf(input.stance, input.locator);
   // A bookmark marks a place; it may carry no passage.
   const passage = kind === "bookmark" ? text(input.text, "text", 5_000) ?? "" : text(input.text, "text", 5_000, true);
   await requireTarget(env, documentId);
@@ -155,17 +195,25 @@ export async function createHighlight(env: Env, input: Record<string, unknown>, 
   const stamp = now.toISOString();
   const values = [id, documentId, passage, text(input.prefix, "prefix", 200), text(input.suffix, "suffix", 200),
     text(input.note, "note", 5_000), text(input.color, "color", 20), made.toISOString(), stamp];
-  if (kind === null && locator === null) {
+  if (kind === null && locator === null && stance === null) {
     // What an article's highlight has always written (kind takes its default).
     await env.DB.prepare(
       `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(...values).run();
   } else {
-    await env.DB.prepare(
-      `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at, locator, kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(...values, locator, kind ?? "highlight").run();
+    try {
+      await env.DB.prepare(
+        `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at, locator, kind, stance)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(...values, locator, kind ?? "highlight", stance).run();
+    } catch (error) {
+      if (!beforeStance(error)) throw error;
+      await env.DB.prepare(
+        `INSERT INTO highlights (id, document_id, text, prefix, suffix, note, color, created_at, updated_at, locator, kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(...values, locator, kind ?? "highlight").run();
+    }
   }
   // Imports (a `created_at` from elsewhere) never follow: the switch is for passages marked from now on.
   const imported = typeof input.created_at === "string";
@@ -199,6 +247,7 @@ export async function updateHighlight(env: Env, id: string, input: Record<string
   const color = "color" in input ? text(input.color, "color", 20) : current.color;
   const kind = "kind" in input ? kindOf(input.kind) ?? "highlight" : current.highlight_kind ?? "highlight";
   const locator = "locator" in input ? locatorText(input.locator) : current.locator ?? null;
+  const stance = "stance" in input ? stanceOf(input.stance) : current.stance ?? null;
   if ("published" in input) {
     // Only the owner, from the app, after a two-step confirm. Bookmarks and note-only marks never go on the site.
     if (typeof input.published !== "boolean") throw new DocumentError("published must be true or false", 400);
@@ -217,6 +266,7 @@ export async function updateHighlight(env: Env, id: string, input: Record<string
   if ("color" in input) updates.color = color;
   if ("locator" in input) updates.locator = locator;
   if ("kind" in input) updates.kind = kind;
+  if ("stance" in input) updates.stance = stance;
   if ("published" in input || ("kind" in input && kind !== "highlight" && "published" in current)) {
     updates.published = input.published ? 1 : 0;
   }

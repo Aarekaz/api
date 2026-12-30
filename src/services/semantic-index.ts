@@ -103,6 +103,15 @@ type Candidate = {
 };
 
 async function collectCandidates(db: D1Database): Promise<Candidate[]> {
+  const hasStance = async () => {
+    try {
+      await db.prepare("SELECT stance FROM highlights LIMIT 0").run();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const stanceSelect = (await hasStance()) ? ", h.stance" : "";
   const [docs, marks, links, books] = await db.batch<Record<string, unknown>>([
     db.prepare(
       `SELECT id, kind, title, substr(body, 1, 3200) AS body
@@ -116,7 +125,7 @@ async function collectCandidates(db: D1Database): Promise<Candidate[]> {
     ),
     db.prepare(
       `SELECT h.id, h.document_id, coalesce(h.kind, 'highlight') AS mark_kind,
-              coalesce(d.title, b.title, '') AS source_title, h.text, h.note
+              coalesce(d.title, b.title, '') AS source_title, h.text, h.note${stanceSelect}
        FROM highlights h
        LEFT JOIN documents d ON h.document_id = d.id AND d.deleted_at IS NULL
          AND d.visibility != 'locked' AND (d.source IS NULL OR d.source NOT GLOB 'trail:*')
@@ -165,13 +174,15 @@ async function collectCandidates(db: D1Database): Promise<Candidate[]> {
     const sourceTitle = String(row.source_title ?? "").trim();
     const text = String(row.text ?? "").trim();
     const note = typeof row.note === "string" ? row.note.trim() : "";
+    const stance = typeof row.stance === "string" ? row.stance.trim() : "";
+    const stanceTag = stance === "disagree" ? "[Disagree] " : stance === "question" ? "[Question] " : "";
     candidates.push({
       itemKey: `hl:${id}`,
       kind,
       sourceId: id,
       documentId,
       title: sourceTitle,
-      text: [sourceTitle, text, note ? `Note: ${note}` : ""].filter(Boolean).join("\n"),
+      text: [sourceTitle, `${stanceTag}${text}`, note ? `Note: ${note}` : ""].filter(Boolean).join("\n"),
       classify: kind === "highlight" && text.length >= 60,
     });
   }
@@ -350,6 +361,7 @@ export type SemanticSearchHits = {
     highlight_kind: string;
     text: string;
     annotation: boolean;
+    stance?: string | null;
     score: number;
   }[];
   links: { id: string; title: string; site: string | null; excerpt: string; score: number }[];
@@ -383,6 +395,9 @@ export async function semanticSearch(
   const limit = Math.max(1, Math.min(options.limit ?? 16, 40));
   const minScore = options.minScore ?? 0.42;
 
+  const stanceSelect = await env.DB.prepare("SELECT stance FROM highlights LIMIT 0").run()
+    .then(() => ", h.stance")
+    .catch(() => "");
   const [docRows, hlRows, linkRows, bookRows] = await env.DB.batch<Record<string, unknown>>([
     env.DB.prepare(
       `SELECT e.source_id AS id, e.vector, d.kind, d.title, d.folder, d.updated_at,
@@ -398,7 +413,7 @@ export async function semanticSearch(
     ),
     env.DB.prepare(
       `SELECT e.source_id AS id, e.vector, h.document_id, coalesce(h.kind, 'highlight') AS highlight_kind,
-              coalesce(d.title, b.title, '') AS title, h.text, h.note
+              coalesce(d.title, b.title, '') AS title, h.text, h.note${stanceSelect}
        FROM semantic_embeddings e
        JOIN highlights h ON h.id = e.source_id
        LEFT JOIN documents d ON h.document_id = d.id AND d.deleted_at IS NULL
@@ -476,6 +491,7 @@ export async function semanticSearch(
           highlight_kind: String(r.highlight_kind ?? "highlight"),
           text: clipSnippet(display),
           annotation: !text && !!note ? true : !!note,
+          stance: typeof r.stance === "string" && r.stance.trim() ? r.stance.trim() : null,
           score,
         };
       },
