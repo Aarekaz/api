@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type { Env } from "../../types/env";
 import { allMigrations, testD1 } from "../helpers/d1";
 import booksRoute, { byteRange } from "../../routes/books";
+import shelfRoute from "../../routes/shelf";
 import highlightsRoute from "../../routes/highlights";
 import documentsRoute from "../../routes/documents";
 import { bodyEtag } from "../../middleware/body-etag";
@@ -85,6 +86,7 @@ function setup(options: { migrations?: string[] } = {}) {
   const root = new Hono<{ Bindings: Env }>();
   root.use("/v1/*", bodyEtag);
   root.route("/v1/books", booksRoute);
+  root.route("/v1/shelf", shelfRoute);
   root.route("/v1/highlights", highlightsRoute);
   root.route("/v1/documents", documentsRoute);
   const send = (path: string, method = "GET", body?: unknown, headers: Record<string, string> = {}) =>
@@ -439,6 +441,148 @@ describe("reading position and time", () => {
     expect(readingStats(sessions, [], 2026, dayOf, "2026-12-04").streak).toEqual({ current: 3, longest: 3, today: false });
     expect(readingStats(sessions, [], 2026, dayOf, "2026-12-03").streak).toEqual({ current: 3, longest: 3, today: true });
     expect(readingStats(sessions, [], 2026, dayOf, "2026-12-05").streak.current).toBe(0);
+  });
+
+  it("auto-syncs accepted reading positions to linked shelf books without publishing or regressing completed books", async () => {
+    const { send, db } = setup();
+    db.exec(`INSERT INTO shelf_items (id, type, title, author, status, published)
+             VALUES (101, 'book', 'EPUB Book', 'A. Author', 'want_to_read', 0),
+                    (102, 'book', 'PDF Book', 'B. Author', 'want_to_read', 0),
+                    (103, 'book', 'Finished Book', 'C. Author', 'completed', 1)`);
+
+    const epub = await uploadBook(send, fileOf(10, 1), {
+      filename: "epub-book.epub",
+      sha: SHA("1"),
+      metadata: { title: "EPUB Book", author: "A. Author" },
+    });
+    expect(epub.shelf_item_id).toBe(101);
+
+    const epubPos = await (await send(`/v1/books/${epub.id}/position`, "PUT", {
+      locator: { href: "ch1.xhtml", locations: { progression: 0.42, totalProgression: 0.42 } },
+      progress: 0.42,
+      at: "2026-12-10T10:00:00Z",
+      device: "iPhone",
+    })).json() as Book & { applied: boolean };
+    expect(epubPos.applied).toBe(true);
+
+    const epubShelf = db.prepare("SELECT status, published, progress_current, progress_total, progress_unit, started_at FROM shelf_items WHERE id = 101").get() as Record<string, unknown>;
+    expect(epubShelf).toMatchObject({
+      status: "reading",
+      published: 0,
+      progress_current: 42,
+      progress_total: 100,
+      progress_unit: "percent",
+      started_at: "2026-12-10T10:00:00.000Z",
+    });
+
+    // Moving further in the book updates progress without duplicating the 'started' diary entry.
+    await send(`/v1/books/${epub.id}/position`, "PUT", {
+      locator: { href: "ch2.xhtml", locations: { progression: 0.55, totalProgression: 0.55 } },
+      progress: 0.55,
+      at: "2026-12-10T11:00:00Z",
+      device: "iPhone",
+    });
+    const starts = db.prepare("SELECT COUNT(*) AS n FROM shelf_log WHERE item_id = 101 AND kind = 'started'").get() as { n: number };
+    expect(starts.n).toBe(1);
+
+    // An older position (applied: false) must not move the shelf back.
+    const stale = await (await send(`/v1/books/${epub.id}/position`, "PUT", {
+      locator: { href: "ch1.xhtml", locations: { progression: 0.1 } },
+      progress: 0.1,
+      at: "2026-12-10T09:00:00Z",
+      device: "Mac",
+    })).json() as { applied: boolean };
+    expect(stale.applied).toBe(false);
+    expect((db.prepare("SELECT progress_current FROM shelf_items WHERE id = 101").get() as { progress_current: number }).progress_current).toBe(55);
+
+    // PDF with stringified JSON locator (as sent by native iOS): 0-based position -> 1-based page.
+    const pdf = await uploadBook(send, fileOf(10, 2), {
+      filename: "pdf-book.pdf",
+      sha: SHA("2"),
+      metadata: { title: "PDF Book", author: "B. Author", page_count: 250 },
+    });
+    expect(pdf.shelf_item_id).toBe(102);
+    const pdfLocatorJson = JSON.stringify({
+      href: "#page=12",
+      type: "application/pdf",
+      locations: { position: 11, anchor: "page:11", totalProgression: 11 / 249 },
+    });
+    await send(`/v1/books/${pdf.id}/position`, "PUT", {
+      locator: pdfLocatorJson,
+      progress: 11 / 249,
+      at: "2026-12-11T08:00:00Z",
+      device: "iPhone",
+    });
+    const pdfShelf = db.prepare("SELECT status, published, progress_current, progress_total, progress_unit FROM shelf_items WHERE id = 102").get() as Record<string, unknown>;
+    expect(pdfShelf).toMatchObject({
+      status: "reading",
+      published: 0,
+      progress_current: 12,
+      progress_total: 250,
+      progress_unit: "page",
+    });
+
+    // A completed shelf book must never regress back to reading.
+    const doneBook = await uploadBook(send, fileOf(10, 3), {
+      filename: "finished-book.epub",
+      sha: SHA("3"),
+      metadata: { title: "Finished Book", author: "C. Author" },
+    });
+    expect(doneBook.shelf_item_id).toBe(103);
+    await send(`/v1/books/${doneBook.id}/position`, "PUT", {
+      locator: { href: "ch1.xhtml", locations: { progression: 0.2 } },
+      progress: 0.2,
+      at: "2026-12-12T08:00:00Z",
+      device: "iPhone",
+    });
+    const doneShelf = db.prepare("SELECT status, published, progress_current FROM shelf_items WHERE id = 103").get() as Record<string, unknown>;
+    expect(doneShelf).toMatchObject({ status: "completed", published: 1, progress_current: null });
+  });
+
+  it("creates a private linked shelf entry idempotently via POST /v1/books/:id/shelf and unlinks on DELETE /v1/shelf/:id", async () => {
+    const { send } = setup();
+    const book = await uploadBook(send, fileOf(10, 4), {
+      filename: "private-book.epub",
+      sha: SHA("4"),
+      metadata: { title: "Private Book", author: "P. Writer" },
+    });
+    await send(`/v1/books/${book.id}/cover`, "POST", new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), { "Content-Type": "image/jpeg" });
+    await send(`/v1/books/${book.id}/position`, "PUT", {
+      locator: { href: "ch1.xhtml", locations: { progression: 0.35 } },
+      progress: 0.35,
+      at: "2026-12-12T10:00:00Z",
+      device: "iPhone",
+    });
+
+    const createdRes = await send(`/v1/books/${book.id}/shelf`, "POST");
+    expect(createdRes.status).toBe(201);
+    const created = await createdRes.json() as {
+      created: boolean;
+      book: Book;
+      shelf_item: { id: number; published: boolean; image_url: string | null; status: string; progress_current: number; progress_total: number; progress_unit: string };
+    };
+    expect(created.created).toBe(true);
+    expect(created.book.shelf_item_id).toBe(created.shelf_item.id);
+    expect(created.shelf_item).toMatchObject({
+      published: false,
+      image_url: null,
+      status: "reading",
+      progress_current: 35,
+      progress_total: 100,
+      progress_unit: "percent",
+    });
+
+    // Calling again is idempotent.
+    const againRes = await send(`/v1/books/${book.id}/shelf`, "POST");
+    expect(againRes.status).toBe(200);
+    const again = await againRes.json() as { created: boolean; shelf_item: { id: number } };
+    expect(again.created).toBe(false);
+    expect(again.shelf_item.id).toBe(created.shelf_item.id);
+
+    // Deleting the shelf item unlinks the book file without deleting it.
+    expect((await send(`/v1/shelf/${created.shelf_item.id}`, "DELETE")).status).toBe(200);
+    const afterBook = await (await send(`/v1/books/${book.id}`)).json() as Book;
+    expect(afterBook.shelf_item_id).toBeNull();
   });
 });
 

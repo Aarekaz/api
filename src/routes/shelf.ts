@@ -712,10 +712,14 @@ app.delete("/:id", async (c) => {
     return notFound(c, "Shelf item");
   }
 
+  const deletedAt = nowIso();
   // Its diary goes with it (the diary only lists entries whose item exists anyway).
   await c.env.DB.prepare("DELETE FROM shelf_log WHERE item_id = ?").bind(id).run().catch(() => undefined);
+  // Unlink any book file pointing at this shelf entry without deleting the file itself.
+  await c.env.DB.prepare("UPDATE books SET shelf_item_id = NULL, updated_at = ? WHERE shelf_item_id = ?")
+    .bind(deletedAt, id).run().catch(() => undefined);
 
-  return c.json({ ok: true, id, deleted_at: nowIso() });
+  return c.json({ ok: true, id, deleted_at: deletedAt });
 });
 
 export default app;

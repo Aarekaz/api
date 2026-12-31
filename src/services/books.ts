@@ -2,6 +2,7 @@ import type { Env } from "../types/env";
 import { HttpError, shortHash } from "../lib/http";
 import { ulid } from "./documents-core";
 import { shiftDay } from "../utils/date";
+import { normalizeShelfItem } from "../utils/normalizers";
 
 // Books: EPUBs and PDFs read in the app. The files are in the private bucket
 // (R2_PRIVATE, books/...) and are only ever read through /v1/books, behind the
@@ -253,6 +254,184 @@ export async function matchShelfItem(env: Env, title: string, author: string | n
 export async function requireShelfBook(env: Env, id: number) {
   const row = await env.DB.prepare("SELECT id FROM shelf_items WHERE id = ? AND type = 'book'").bind(id).first();
   if (!row) throw new HttpError(404, "Shelf book not found");
+}
+
+/**
+ * Extracts a 1-based page number from a ReadingLocator (either a parsed object
+ * or a JSON string, as sent by the native apps).
+ */
+export function extractLocatorPage(locator: unknown): number | null {
+  let value: unknown = locator;
+  for (let i = 0; i < 2 && typeof value === "string"; i++) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== "object") return null;
+  const record = value as { href?: unknown; locations?: { position?: unknown; anchor?: unknown } };
+  const position = record.locations?.position;
+  if (typeof position === "number" && Number.isInteger(position) && position >= 0) {
+    return position + 1;
+  }
+  const anchor = record.locations?.anchor;
+  if (typeof anchor === "string") {
+    const match = anchor.match(/^page:(\d+)$/);
+    if (match) return Number(match[1]) + 1;
+  }
+  if (typeof record.href === "string") {
+    const match = record.href.match(/^#page=(\d+)$/);
+    if (match) {
+      const page = Number(match[1]);
+      return Number.isInteger(page) && page >= 1 ? page : null;
+    }
+  }
+  return null;
+}
+
+/** Maps a book file's format, page count, locator and progress (0–1) onto shelf_items progress fields. */
+export function bookShelfProgress(
+  book: Pick<BookRow, "format" | "page_count">,
+  locator: unknown,
+  progress: number,
+): { progress_current: number | null; progress_total: number | null; progress_unit: string | null } {
+  const totalPages = book.page_count && book.page_count > 0 ? book.page_count : null;
+  if (book.format === "pdf") {
+    const page = extractLocatorPage(locator);
+    if (page !== null) {
+      return { progress_current: page, progress_total: totalPages, progress_unit: "page" };
+    }
+    if (totalPages !== null) {
+      return { progress_current: null, progress_total: totalPages, progress_unit: "page" };
+    }
+  }
+  if (progress > 0) {
+    const pct = progress >= 0.995 ? 100 : Math.max(1, Math.min(99, Math.round(progress * 100)));
+    return { progress_current: pct, progress_total: 100, progress_unit: "percent" };
+  }
+  return {
+    progress_current: null,
+    progress_total: totalPages,
+    progress_unit: totalPages !== null ? "page" : null,
+  };
+}
+
+/**
+ * Syncs a newly accepted book reading position onto its linked shelf_items row
+ * without ever flipping `published` or regressing a `completed` book.
+ */
+export async function syncBookPositionToShelf(
+  env: Env,
+  book: BookRow,
+  locator: unknown,
+  progress: number,
+  at: string,
+  now = new Date(),
+): Promise<void> {
+  if (book.shelf_item_id == null) return;
+  const derived = bookShelfProgress(book, locator, progress);
+  if (progress <= 0 && derived.progress_current == null) return;
+
+  const shelf = await env.DB.prepare(
+    "SELECT id, type, status, started_at, progress_total FROM shelf_items WHERE id = ? AND type = 'book'",
+  ).bind(book.shelf_item_id).first<{
+    id: number; type: string; status: string | null; started_at: string | null; progress_total: number | null;
+  }>();
+  if (!shelf || shelf.status === "completed") return;
+
+  const stamp = now.toISOString();
+  const nextTotal = derived.progress_unit === "percent"
+    ? 100
+    : (derived.progress_total ?? shelf.progress_total);
+  const wasReading = shelf.status === "reading";
+
+  await env.DB.prepare(
+    `UPDATE shelf_items
+     SET status = 'reading',
+         started_at = COALESCE(started_at, ?),
+         progress_current = ?,
+         progress_total = ?,
+         progress_unit = ?,
+         updated_at = ?
+     WHERE id = ? AND type = 'book' AND COALESCE(status, '') <> 'completed'`,
+  ).bind(at, derived.progress_current, nextTotal, derived.progress_unit, stamp, shelf.id).run();
+
+  if (!wasReading) {
+    const existingStart = await env.DB.prepare(
+      "SELECT 1 FROM shelf_log WHERE item_id = ? AND kind = 'started' LIMIT 1",
+    ).bind(shelf.id).first();
+    if (!existingStart) {
+      await env.DB.prepare(
+        `INSERT INTO shelf_log (item_id, kind, logged_at, status, progress_current, progress_total, progress_unit, rewatch, created_at)
+         VALUES (?, 'started', ?, 'reading', ?, ?, ?, 0, ?)`,
+      ).bind(shelf.id, at, derived.progress_current, nextTotal, derived.progress_unit, stamp).run();
+    }
+  }
+}
+
+/**
+ * Ensures a book file has a linked shelf_items row (always private: published = 0,
+ * image_url = NULL so private cover keys never leak onto the public site).
+ */
+export async function ensureShelfForBook(
+  env: Env,
+  book: BookRow,
+  options: { status?: string } = {},
+  now = new Date(),
+): Promise<{ book: BookRow; shelf_item: Record<string, unknown>; created: boolean }> {
+  if (book.shelf_item_id != null) {
+    const existing = await env.DB.prepare("SELECT * FROM shelf_items WHERE id = ? AND type = 'book'")
+      .bind(book.shelf_item_id).first<Record<string, unknown>>();
+    if (existing) {
+      return { book, shelf_item: normalizeShelfItem(existing), created: false };
+    }
+  }
+
+  const stamp = now.toISOString();
+  const status = options.status
+    ?? (book.status === "finished" || book.progress >= 0.995
+      ? "completed"
+      : book.status === "reading" || book.progress > 0
+        ? "reading"
+        : "want_to_read");
+  const derived = bookShelfProgress(book, parseJsonText(book.locator), book.progress);
+  const startedAt = book.started_at ?? (status === "reading" ? (book.position_at ?? book.last_opened_at ?? stamp) : null);
+  const completedAt = status === "completed" ? (book.finished_at ?? stamp) : null;
+
+  const insert = await env.DB.prepare(
+    `INSERT INTO shelf_items (
+       type, title, author, image_url, tags_json, date_added, published,
+       status, started_at, completed_at, progress_current, progress_total, progress_unit,
+       showcase, created_at, updated_at
+     ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+  ).bind(
+    book.title,
+    book.author,
+    stamp,
+    status,
+    startedAt,
+    completedAt,
+    derived.progress_current,
+    derived.progress_total,
+    derived.progress_unit,
+    stamp,
+    stamp,
+  ).run();
+
+  const shelfId = Number((insert as { meta?: { last_row_id?: number } }).meta?.last_row_id);
+  await env.DB.prepare("UPDATE books SET shelf_item_id = ?, updated_at = ? WHERE id = ?")
+    .bind(shelfId, stamp, book.id).run();
+
+  const [updatedBook, shelfRow] = await Promise.all([
+    getBook(env, book.id),
+    env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?").bind(shelfId).first<Record<string, unknown>>(),
+  ]);
+  return {
+    book: updatedBook,
+    shelf_item: normalizeShelfItem(shelfRow!),
+    created: true,
+  };
 }
 
 // MARK: Stats

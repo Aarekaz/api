@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { Env } from "../types/env";
-import { HttpError, appErrors, body, cursorFrom, fail, limitFrom, list, objectBody, ok, page, parse } from "../lib/http";
+import { HttpError, appErrors, body, cursorFrom, fail, later, limitFrom, list, objectBody, ok, page, parse } from "../lib/http";
 import { receivePhoto } from "../lib/private-photos";
+import { fillBookCatalog } from "../services/book-catalog";
 import {
   apiTags,
   authSecurity,
@@ -21,6 +22,7 @@ import {
   MAX_BOOK,
   type BookRow,
   type UploadRow,
+  ensureShelfForBook,
   existingBook,
   findBySha,
   formatOf,
@@ -38,6 +40,7 @@ import {
   resumableUpload,
   startUpload,
   storePart,
+  syncBookPositionToShelf,
   uploadedParts,
 } from "../services/books";
 import { dayIn } from "./journal";
@@ -162,6 +165,11 @@ const UpdateBook = z.object({
   finished_at: isoInstant.nullable(),
   shelf_item_id: z.number().int().positive().nullable(),
 }).partial().strict();
+
+const SHELF_BOOK_STATUSES = ["library", "reading", "completed", "want_to_read", "paused", "dnf"] as const;
+const EnsureShelf = z.object({
+  status: z.enum(SHELF_BOOK_STATUSES).optional(),
+});
 
 const Position = z.object({
   locator: z.unknown().refine((v) => v !== undefined, "locator is required").openapi({ description: "Opaque JSON the app writes" }),
@@ -291,9 +299,19 @@ openApiRegistry.registerPath({
 openApiRegistry.registerPath({
   method: "put", path: "/v1/books/{id}/position", tags: [TAG], summary: "Save the reading position (newest wins)", security: authSecurity,
   description: "Ignored when the book has a position read at or after `at` (applied: false; the book shows the newer one). "
-    + "Otherwise also sets last_opened_at, started_at when empty, and status reading unless the book is finished.",
+    + "Otherwise also sets last_opened_at, started_at when empty, status reading unless the book is finished, and syncs "
+    + "linked shelf_items progress (without changing published or regressing a completed book).",
   request: { params: idParams, body: openApiJsonRequestBody(Position) },
   responses: structuredOkResponses(bookSchema.extend({ applied: z.boolean() })),
+});
+openApiRegistry.registerPath({
+  method: "post", path: "/v1/books/{id}/shelf", tags: [TAG], summary: "Ensure a private shelf entry exists for this book", security: authSecurity,
+  description: "Creates a private shelf_items row (published: false, image_url: null) linked to this book, or returns the existing one (200).",
+  request: { params: idParams, body: openApiJsonRequestBody(EnsureShelf) },
+  responses: {
+    ...structuredCreatedResponses(z.object({ book: bookSchema, shelf_item: z.object({}).passthrough(), created: z.boolean() })),
+    200: openApiResponse(z.object({ book: bookSchema, shelf_item: z.object({}).passthrough(), created: z.boolean() }), "Already linked to a shelf book"),
+  },
 });
 openApiRegistry.registerPath({
   method: "post", path: "/v1/books/{id}/sessions", tags: [TAG], summary: "Record a reading sitting", security: authSecurity,
@@ -558,7 +576,31 @@ app.put("/:id/position", async (c) => {
      WHERE id = ?6 AND deleted_at IS NULL AND (position_at IS NULL OR position_at < ?3)`,
   ).bind(JSON.stringify(input.locator), input.progress, input.at, input.device || null, new Date().toISOString(), book.id).run();
   const applied = (result.meta?.changes ?? 0) === 1;
-  return ok(c, { ...presentBook(c.env, await getBook(c.env, book.id)), applied });
+  const updated = await getBook(c.env, book.id);
+  if (applied) {
+    await syncBookPositionToShelf(c.env, updated, input.locator, input.progress, input.at).catch(() => undefined);
+  }
+  return ok(c, { ...presentBook(c.env, updated), applied });
+});
+
+app.post("/:id/shelf", async (c) => {
+  const raw = await c.req.text();
+  let parsed: unknown = {};
+  if (raw.trim()) {
+    try { parsed = JSON.parse(raw); }
+    catch { return fail(c, 400, "Invalid JSON"); }
+  }
+  const input = parse(EnsureShelf, parsed);
+  const current = await getBook(c.env, c.req.param("id"));
+  const result = await ensureShelfForBook(c.env, current, input);
+  if (result.created && result.book.shelf_item_id != null) {
+    later(c)?.(fillBookCatalog(c.env.DB, result.book.shelf_item_id).catch(() => undefined));
+  }
+  return ok(
+    c,
+    { book: presentBook(c.env, result.book), shelf_item: result.shelf_item, created: result.created },
+    result.created ? 201 : 200,
+  );
 });
 
 type SessionRow = {
