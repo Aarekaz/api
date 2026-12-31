@@ -19,6 +19,9 @@ import {
   onThisDay, PLACE_KEY, saveNames, setAnswer, str, TRAVEL_MODES, updateSaved, visitDay, visitDays, visitMonths, visitSources,
   visitsAt, VisitTimeError, visitYears, type CleanJourney, type CleanVisit, type JourneyInput, type VisitInput,
 } from "../services/places";
+import {
+  batchNamePlaces, dayContext, deletePlaceEra, ERA_STATUSES, placeField, unnamedClusters, upsertAtmosphereBatch, upsertPlaceEra,
+} from "../services/places-v2";
 import { isDay } from "../utils/date";
 
 export { cleanJourney, cleanSaved, cleanVisit, findTrips, TRAVEL_MODES, type AwayDay } from "../services/places";
@@ -915,6 +918,205 @@ app.post("/journeys", async (c) => {
   } catch (error) {
     return failWith(c, error, "Journeys request");
   }
+});
+
+// ---------------------------------------------------------------------------
+// Places v2: Living Memory Spine, Ghost Places, batch clusters & 3D city assets.
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/visits/day-context",
+  tags: [TAG],
+  summary: "Full Connected Day context with stays, moves, ERA5 atmosphere, and cross-space memories",
+  security: authSecurity,
+  request: { query: z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), offset }) },
+  responses: structuredOkResponses(z.record(z.string(), z.unknown())),
+});
+app.get("/day-context", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const date = c.req.query("date") ?? "";
+  if (!isDay(date)) return fail(c, 400, "date must look like 2024-05-01");
+  return ok(c, await dayContext(c.env, date, offsetOf(c.req.query("offset"))));
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/visits/place-field",
+  tags: [TAG],
+  summary: "Print-style Place Field Sheet: eras (Ghost Places), weather-stamped visits, and linked memories",
+  security: authSecurity,
+  request: { query: z.object({ key: placeKey }) },
+  responses: structuredOkResponses(z.record(z.string(), z.unknown())),
+});
+app.get("/place-field", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  const key = c.req.query("key") ?? "";
+  if (!PLACE_KEY.test(key)) return fail(c, 400, "key must look like 38.898,-77.037");
+  return ok(c, await placeField(c.env, key));
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/visits/unnamed-clusters",
+  tags: [TAG],
+  summary: "Cluster repeated unnamed/weakly-named grid keys within 180 m for 1-tap batch repair",
+  security: authSecurity,
+  responses: structuredOkResponses(z.object({ clusters: z.array(z.record(z.string(), z.unknown())) })),
+});
+app.get("/unnamed-clusters", async (c) => {
+  return ok(c, { clusters: await unnamedClusters(c.env) });
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/visits/batch-name",
+  tags: [TAG],
+  summary: "Rename a cluster of place keys atomically; returns previous rows for 1-tap Undo",
+  security: authSecurity,
+  request: {
+    body: openApiJsonRequestBody(z.object({
+      keys: z.array(placeKey).min(1).max(200),
+      name: z.string().min(1).max(160),
+      city: z.string().max(120).nullable().optional(),
+      country: z.string().max(120).nullable().optional(),
+      category: z.string().max(80).nullable().optional(),
+    })),
+  },
+  responses: structuredOkResponses(z.object({
+    updated: z.number().int(),
+    previous: z.array(z.record(z.string(), z.unknown())),
+  })),
+});
+app.post("/batch-name", async (c) => {
+  const b = (await objectBody(c).catch(() => null)) as Record<string, unknown> | null;
+  const keys = Array.isArray(b?.keys) ? b!.keys.filter((k): k is string => typeof k === "string" && PLACE_KEY.test(k)) : [];
+  const name = b ? str(b.name, 160) : null;
+  if (!keys.length || !name) return fail(c, 400, "Send keys[] and name");
+  const result = await batchNamePlaces(c.env, {
+    keys, name, city: str(b?.city, 120), country: str(b?.country, 120), category: str(b?.category, 80),
+  });
+  return ok(c, result);
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/visits/eras",
+  tags: [TAG],
+  summary: "Create or update a Ghost Place temporal identity era",
+  security: authSecurity,
+  request: {
+    body: openApiJsonRequestBody(z.object({
+      id: z.number().int().optional(),
+      place_key: placeKey,
+      name: z.string().min(1).max(160),
+      category: z.string().max(80).nullable().optional(),
+      status: z.enum(ERA_STATUSES).optional(),
+      valid_from: z.string().max(20).nullable().optional(),
+      valid_to: z.string().max(20).nullable().optional(),
+      note: z.string().max(500).nullable().optional(),
+    })),
+  },
+  responses: structuredOkResponses(z.record(z.string(), z.unknown())),
+});
+app.post("/eras", async (c) => {
+  const b = (await objectBody(c).catch(() => null)) as Record<string, unknown> | null;
+  const key = typeof b?.place_key === "string" && PLACE_KEY.test(b.place_key) ? b.place_key : null;
+  const name = b ? str(b.name, 160) : null;
+  if (!key || !name) return fail(c, 400, "Send place_key and name");
+  const status = typeof b?.status === "string" && (ERA_STATUSES as readonly string[]).includes(b.status)
+    ? (b.status as (typeof ERA_STATUSES)[number])
+    : "open";
+  const era = await upsertPlaceEra(c.env, {
+    id: typeof b?.id === "number" ? b.id : null,
+    place_key: key,
+    name,
+    category: str(b?.category, 80),
+    status,
+    valid_from: str(b?.valid_from, 20),
+    valid_to: str(b?.valid_to, 20),
+    note: str(b?.note, 500),
+  });
+  return era ? ok(c, era) : fail(c, 404, "Not found");
+});
+
+openApiRegistry.registerPath({
+  method: "delete",
+  path: "/v1/visits/eras/{id}",
+  tags: [TAG],
+  summary: "Delete a Ghost Place temporal identity era",
+  security: authSecurity,
+  request: { params: z.object({ id: z.coerce.number().int() }) },
+  responses: structuredOkResponses(z.object({ deleted: z.boolean() })),
+});
+app.delete("/eras/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return fail(c, 400, "Invalid id");
+  return ok(c, { deleted: await deletePlaceEra(c.env, id) });
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/visits/atmosphere",
+  tags: [TAG],
+  summary: "Upsert a batch of daily atmospheric records (Open-Meteo ERA5 backfill)",
+  security: authSecurity,
+  request: {
+    body: openApiJsonRequestBody(z.object({
+      rows: z.array(z.object({
+        city_key: z.string().min(1).max(60),
+        day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        latitude: z.number(),
+        longitude: z.number(),
+        elevation_m: z.number().nullable().optional(),
+        weather_code: z.number().int().nullable().optional(),
+        temp_max_c: z.number().nullable().optional(),
+        temp_min_c: z.number().nullable().optional(),
+        precip_mm: z.number().nullable().optional(),
+        sunrise_utc: z.string().nullable().optional(),
+        sunset_utc: z.string().nullable().optional(),
+        source: z.string().max(60).optional(),
+      })).min(1).max(500),
+    })),
+  },
+  responses: structuredOkResponses(z.object({ saved: z.number().int() })),
+});
+app.post("/atmosphere", async (c) => {
+  const b = (await objectBody(c).catch(() => null)) as { rows?: unknown } | null;
+  if (!Array.isArray(b?.rows) || b!.rows.length === 0 || b!.rows.length > 500) {
+    return fail(c, 400, "Send rows: 1 to 500 items");
+  }
+  const rows = b!.rows as Array<{
+    city_key: string; day: string; latitude: number; longitude: number;
+    elevation_m?: number | null; weather_code?: number | null;
+    temp_max_c?: number | null; temp_min_c?: number | null; precip_mm?: number | null;
+    sunrise_utc?: string | null; sunset_utc?: string | null; source?: string;
+  }>;
+  return ok(c, await upsertAtmosphereBatch(c.env, rows));
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/visits/city-3d",
+  tags: [TAG],
+  summary: "Fetch private real OSM + Copernicus DEM 3D city model JSON from R2",
+  security: authSecurity,
+  request: { query: z.object({ city: z.enum(["kathmandu", "arlington"]) }) },
+  responses: structuredOkResponses(z.record(z.string(), z.unknown())),
+});
+app.get("/city-3d", async (c) => {
+  const city = c.req.query("city") ?? "";
+  if (city !== "kathmandu" && city !== "arlington") {
+    return fail(c, 400, "city must be kathmandu or arlington");
+  }
+  const obj = await c.env.R2_PRIVATE?.get(`places/3d/${city}.json`);
+  if (!obj) return fail(c, 404, "3D city model not uploaded");
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "private, max-age=86400",
+    },
+  });
 });
 
 export default app;
