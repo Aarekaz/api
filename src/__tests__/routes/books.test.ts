@@ -221,7 +221,7 @@ describe("book uploads", () => {
     expect(res.status).toBe(503);
   });
 
-  it("links the shelf's book when the title and author obviously match", async () => {
+  it("links the shelf's book when the title and author obviously match, otherwise creates a private canonical shelf entry", async () => {
     const { send, db } = setup();
     db.exec(`INSERT INTO shelf_items (id, type, title, author) VALUES (41, 'book', 'Steal Like An Artist', 'Austin Kleon'),
       (42, 'book', 'Show Your Work!', 'Austin Kleon'), (43, 'book', 'Dune', 'Frank Herbert'), (44, 'book', 'Dune', 'Someone Else'),
@@ -231,7 +231,16 @@ describe("book uploads", () => {
     const show = await uploadBook(send, fileOf(10, 2), { sha: SHA("2"), metadata: { title: "Show Your Work", author: null } });
     expect(show.shelf_item_id).toBe(42);
     const dune = await uploadBook(send, fileOf(10, 3), { sha: SHA("3"), metadata: { title: "Dune" } });
-    expect(dune.shelf_item_id).toBeNull(); // two shelf books called Dune
+    expect(dune.shelf_item_id).not.toBeNull();
+    expect(dune.shelf_item_id).not.toBe(43);
+    expect(dune.shelf_item_id).not.toBe(44);
+    const duneShelf = db.prepare("SELECT published, image_url, status, metadata_json FROM shelf_items WHERE id = ?").get(dune.shelf_item_id) as Record<string, unknown>;
+    expect(duneShelf).toMatchObject({
+      published: 0,
+      image_url: null,
+      status: "library",
+    });
+    expect(JSON.parse(String(duneShelf.metadata_json))).toEqual({ reading_format: "file" });
     const herbert = await uploadBook(send, fileOf(10, 4), { sha: SHA("4"), metadata: { title: "Dune", author: "Herbert, Frank" } });
     expect(herbert.shelf_item_id).toBe(43); // "Herbert, Frank" is Frank Herbert's surname first
     expect(looseTitle("Steal Like an Artist: 10 Things")).toBe(looseTitle("steal like an artist"));
@@ -539,13 +548,18 @@ describe("reading position and time", () => {
     expect(doneShelf).toMatchObject({ status: "completed", published: 1, progress_current: null });
   });
 
-  it("creates a private linked shelf entry idempotently via POST /v1/books/:id/shelf and unlinks on DELETE /v1/shelf/:id", async () => {
-    const { send } = setup();
+  it("auto-creates a private linked shelf entry on upload, keeps POST /v1/books/:id/shelf idempotent, and unlinks on DELETE /v1/shelf/:id", async () => {
+    const { send, db } = setup();
     const book = await uploadBook(send, fileOf(10, 4), {
       filename: "private-book.epub",
       sha: SHA("4"),
       metadata: { title: "Private Book", author: "P. Writer" },
     });
+    expect(book.shelf_item_id).not.toBeNull();
+    const initialShelf = db.prepare("SELECT published, image_url, status, metadata_json FROM shelf_items WHERE id = ?").get(book.shelf_item_id) as Record<string, unknown>;
+    expect(initialShelf).toMatchObject({ published: 0, image_url: null, status: "library" });
+    expect(JSON.parse(String(initialShelf.metadata_json))).toEqual({ reading_format: "file" });
+
     await send(`/v1/books/${book.id}/cover`, "POST", new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]), { "Content-Type": "image/jpeg" });
     await send(`/v1/books/${book.id}/position`, "PUT", {
       locator: { href: "ch1.xhtml", locations: { progression: 0.35 } },
@@ -554,17 +568,9 @@ describe("reading position and time", () => {
       device: "iPhone",
     });
 
-    const createdRes = await send(`/v1/books/${book.id}/shelf`, "POST");
-    expect(createdRes.status).toBe(201);
-    const created = await createdRes.json() as {
-      created: boolean;
-      book: Book;
-      shelf_item: { id: number; published: boolean; image_url: string | null; status: string; progress_current: number; progress_total: number; progress_unit: string };
-    };
-    expect(created.created).toBe(true);
-    expect(created.book.shelf_item_id).toBe(created.shelf_item.id);
-    expect(created.shelf_item).toMatchObject({
-      published: false,
+    const syncedShelf = db.prepare("SELECT published, image_url, status, progress_current, progress_total, progress_unit FROM shelf_items WHERE id = ?").get(book.shelf_item_id) as Record<string, unknown>;
+    expect(syncedShelf).toMatchObject({
+      published: 0,
       image_url: null,
       status: "reading",
       progress_current: 35,
@@ -572,17 +578,104 @@ describe("reading position and time", () => {
       progress_unit: "percent",
     });
 
-    // Calling again is idempotent.
+    // Calling POST /v1/books/:id/shelf on an already-linked book is idempotent.
     const againRes = await send(`/v1/books/${book.id}/shelf`, "POST");
     expect(againRes.status).toBe(200);
     const again = await againRes.json() as { created: boolean; shelf_item: { id: number } };
     expect(again.created).toBe(false);
-    expect(again.shelf_item.id).toBe(created.shelf_item.id);
+    expect(again.shelf_item.id).toBe(book.shelf_item_id);
 
     // Deleting the shelf item unlinks the book file without deleting it.
-    expect((await send(`/v1/shelf/${created.shelf_item.id}`, "DELETE")).status).toBe(200);
+    expect((await send(`/v1/shelf/${book.shelf_item_id}`, "DELETE")).status).toBe(200);
     const afterBook = await (await send(`/v1/books/${book.id}`)).json() as Book;
     expect(afterBook.shelf_item_id).toBeNull();
+
+    // POST /v1/books/:id/shelf recreates a private shelf entry cleanly.
+    const recreatedRes = await send(`/v1/books/${book.id}/shelf`, "POST");
+    expect(recreatedRes.status).toBe(201);
+    const recreated = await recreatedRes.json() as {
+      created: boolean;
+      book: Book;
+      shelf_item: { id: number; published: boolean; image_url: string | null; status: string; progress_current: number; progress_total: number; progress_unit: string };
+    };
+    expect(recreated.created).toBe(true);
+    expect(recreated.book.shelf_item_id).toBe(recreated.shelf_item.id);
+    expect(recreated.shelf_item).toMatchObject({
+      published: false,
+      image_url: null,
+      status: "reading",
+      progress_current: 35,
+      progress_total: 100,
+      progress_unit: "percent",
+    });
+  });
+
+  it("respects reading_format: physical when syncing book positions", async () => {
+    const { send, db } = setup();
+    const book = await uploadBook(send, fileOf(10, 5), {
+      filename: "thinking.epub",
+      sha: SHA("5"),
+      metadata: { title: "Thinking, Fast and Slow", author: "Daniel Kahneman" },
+    });
+    expect(book.shelf_item_id).not.toBeNull();
+    db.prepare(
+      `UPDATE shelf_items
+       SET status = 'reading', progress_current = 142, progress_total = 499, progress_unit = 'page',
+           metadata_json = ?
+       WHERE id = ?`,
+    ).run(JSON.stringify({ reading_format: "physical" }), book.shelf_item_id);
+
+    const physicalPos = await (await send(`/v1/books/${book.id}/position`, "PUT", {
+      locator: { href: "ch2.xhtml", locations: { progression: 0.25 } },
+      progress: 0.25,
+      at: "2026-12-12T12:00:00Z",
+      device: "iPhone",
+    })).json() as Book & { applied: boolean };
+    expect(physicalPos.applied).toBe(true);
+    expect(physicalPos.progress).toBe(0.25);
+
+    const untouchedShelf = db.prepare("SELECT progress_current, progress_total, progress_unit FROM shelf_items WHERE id = ?").get(book.shelf_item_id) as Record<string, unknown>;
+    expect(untouchedShelf).toEqual({ progress_current: 142, progress_total: 499, progress_unit: "page" });
+
+    // Switching back to file resumes auto-sync.
+    db.prepare("UPDATE shelf_items SET metadata_json = ? WHERE id = ?")
+      .run(JSON.stringify({ reading_format: "file" }), book.shelf_item_id);
+    await send(`/v1/books/${book.id}/position`, "PUT", {
+      locator: { href: "ch4.xhtml", locations: { progression: 0.4 } },
+      progress: 0.4,
+      at: "2026-12-12T13:00:00Z",
+      device: "iPhone",
+    });
+    const syncedShelf = db.prepare("SELECT progress_current, progress_total, progress_unit FROM shelf_items WHERE id = ?").get(book.shelf_item_id) as Record<string, unknown>;
+    expect(syncedShelf).toEqual({ progress_current: 40, progress_total: 100, progress_unit: "percent" });
+  });
+
+  it("backfills unlinked books via POST /v1/books/backfill-shelf idempotently", async () => {
+    const { send, db } = setup();
+    db.exec(`INSERT INTO shelf_items (id, type, title, author, status, published)
+             VALUES (201, 'book', 'Matched Book', 'M. Author', 'completed', 1)`);
+    db.exec(`INSERT INTO books (id, title, author, format, file_key, file_size, sha256, status, progress, added_at, updated_at, deleted_at)
+             VALUES ('b-match', 'Matched Book', 'M. Author', 'epub', 'books/b-match.epub', 100, '${SHA("6")}', 'unread', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL),
+                    ('b-new', 'Orphan PDF', NULL, 'pdf', 'books/b-new.pdf', 200, '${SHA("7")}', 'unread', 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', NULL),
+                    ('b-del', 'Deleted File', NULL, 'epub', 'books/b-del.epub', 150, '${SHA("8")}', 'unread', 0, '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z', '2026-02-01T00:00:00Z')`);
+
+    const first = await (await send("/v1/books/backfill-shelf", "POST")).json() as Record<string, number>;
+    expect(first).toEqual({ matched: 1, created: 1, total_processed: 2, remaining_unlinked: 0 });
+
+    const matchRow = db.prepare("SELECT shelf_item_id FROM books WHERE id = 'b-match'").get() as { shelf_item_id: number };
+    expect(matchRow.shelf_item_id).toBe(201);
+
+    const newRow = db.prepare("SELECT shelf_item_id FROM books WHERE id = 'b-new'").get() as { shelf_item_id: number };
+    const createdShelf = db.prepare("SELECT published, image_url, status, metadata_json FROM shelf_items WHERE id = ?").get(newRow.shelf_item_id) as Record<string, unknown>;
+    expect(createdShelf).toMatchObject({ published: 0, image_url: null, status: "library" });
+    expect(JSON.parse(String(createdShelf.metadata_json))).toEqual({ reading_format: "file" });
+
+    const delRow = db.prepare("SELECT shelf_item_id FROM books WHERE id = 'b-del'").get() as { shelf_item_id: number | null };
+    expect(delRow.shelf_item_id).toBeNull();
+
+    // Calling again is a no-op.
+    const second = await (await send("/v1/books/backfill-shelf", "POST")).json() as Record<string, number>;
+    expect(second).toEqual({ matched: 0, created: 0, total_processed: 0, remaining_unlinked: 0 });
   });
 });
 

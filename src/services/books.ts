@@ -204,11 +204,40 @@ export interface BookMetadata {
 
 const titleFromFilename = (filename: string) => filename.replace(/\.(epub|pdf)$/i, "").replace(/[_]+/g, " ").trim() || "Untitled";
 
-export async function insertBook(env: Env, upload: UploadRow, size: number, meta: BookMetadata, now = new Date()): Promise<BookRow> {
+export async function insertBook(env: Env, upload: UploadRow, size: number, meta: BookMetadata, now = new Date()): Promise<{ book: BookRow; shelfCreated: boolean }> {
   const title = meta.title?.trim() || titleFromFilename(upload.filename);
   const author = meta.author?.trim() || null;
-  const shelfItemId = await matchShelfItem(env, title, author);
   const stamp = now.toISOString();
+  let shelfItemId = await matchShelfItem(env, title, author);
+  let shelfCreated = false;
+  if (shelfItemId === null) {
+    const totalPages = meta.page_count && meta.page_count > 0 ? meta.page_count : null;
+    try {
+      const insertShelf = await env.DB.prepare(
+        `INSERT INTO shelf_items (
+           type, title, author, image_url, tags_json, date_added, published,
+           status, progress_current, progress_total, progress_unit,
+           showcase, metadata_json, created_at, updated_at
+         ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, 'library', NULL, ?, ?, 0, ?, ?, ?)`,
+      ).bind(
+        title,
+        author,
+        stamp,
+        totalPages,
+        totalPages !== null ? "page" : null,
+        JSON.stringify({ reading_format: "file" }),
+        stamp,
+        stamp,
+      ).run();
+      const insertedId = Number((insertShelf as { meta?: { last_row_id?: number } }).meta?.last_row_id);
+      if (Number.isInteger(insertedId) && insertedId > 0) {
+        shelfItemId = insertedId;
+        shelfCreated = true;
+      }
+    } catch {
+      shelfItemId = null;
+    }
+  }
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO books (id, title, author, format, file_key, file_size, sha256, language, publisher, published, description,
@@ -219,7 +248,7 @@ export async function insertBook(env: Env, upload: UploadRow, size: number, meta
       shelfItemId, stamp, stamp),
     env.DB.prepare("UPDATE book_uploads SET completed_at = ?, book_id = ? WHERE id = ?").bind(stamp, upload.id, upload.id),
   ]);
-  return getBook(env, upload.id);
+  return { book: await getBook(env, upload.id), shelfCreated };
 }
 
 // MARK: Shelf
@@ -246,9 +275,18 @@ export async function matchShelfItem(env: Env, title: string, author: string | n
   } catch {
     return null;
   }
-  const same = rows.filter((r) => r.title && looseTitle(r.title) === want)
-    .filter((r) => !author || !r.author || r.author.split(/,|&| and /).some((a) => surname(a) === surname(author.split(/,|&| and /)[0])));
-  return same.length === 1 ? same[0].id : null;
+  const sameTitle = rows.filter((r) => r.title && looseTitle(r.title) === want);
+  if (author) {
+    const wantSurname = surname(author.split(/,|&| and /)[0]);
+    const authorMatches = sameTitle.filter((r) =>
+      r.author && r.author.split(/,|&| and /).some((a) => surname(a) === wantSurname),
+    );
+    if (authorMatches.length === 1) return authorMatches[0].id;
+    if (authorMatches.length > 1) return null;
+    const untitledAuthor = sameTitle.filter((r) => !r.author);
+    return untitledAuthor.length === 1 ? untitledAuthor[0].id : null;
+  }
+  return sameTitle.length === 1 ? sameTitle[0].id : null;
 }
 
 export async function requireShelfBook(env: Env, id: number) {
@@ -334,11 +372,15 @@ export async function syncBookPositionToShelf(
   if (progress <= 0 && derived.progress_current == null) return;
 
   const shelf = await env.DB.prepare(
-    "SELECT id, type, status, started_at, progress_total FROM shelf_items WHERE id = ? AND type = 'book'",
+    "SELECT id, type, status, started_at, progress_total, metadata_json FROM shelf_items WHERE id = ? AND type = 'book'",
   ).bind(book.shelf_item_id).first<{
-    id: number; type: string; status: string | null; started_at: string | null; progress_total: number | null;
+    id: number; type: string; status: string | null; started_at: string | null; progress_total: number | null; metadata_json: string | null;
   }>();
   if (!shelf || shelf.status === "completed") return;
+  const meta = parseJsonText(shelf.metadata_json);
+  if (meta && typeof meta === "object" && (meta as { reading_format?: unknown }).reading_format === "physical") {
+    return;
+  }
 
   const stamp = now.toISOString();
   const nextTotal = derived.progress_unit === "percent"
@@ -377,7 +419,7 @@ export async function syncBookPositionToShelf(
 export async function ensureShelfForBook(
   env: Env,
   book: BookRow,
-  options: { status?: string } = {},
+  options: { status?: string; readingFormat?: "physical" | "file" } = {},
   now = new Date(),
 ): Promise<{ book: BookRow; shelf_item: Record<string, unknown>; created: boolean }> {
   if (book.shelf_item_id != null) {
@@ -398,13 +440,14 @@ export async function ensureShelfForBook(
   const derived = bookShelfProgress(book, parseJsonText(book.locator), book.progress);
   const startedAt = book.started_at ?? (status === "reading" ? (book.position_at ?? book.last_opened_at ?? stamp) : null);
   const completedAt = status === "completed" ? (book.finished_at ?? stamp) : null;
+  const metadataJson = JSON.stringify({ reading_format: options.readingFormat ?? "file" });
 
   const insert = await env.DB.prepare(
     `INSERT INTO shelf_items (
        type, title, author, image_url, tags_json, date_added, published,
        status, started_at, completed_at, progress_current, progress_total, progress_unit,
-       showcase, created_at, updated_at
-     ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+       showcase, metadata_json, created_at, updated_at
+     ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
   ).bind(
     book.title,
     book.author,
@@ -415,6 +458,7 @@ export async function ensureShelfForBook(
     derived.progress_current,
     derived.progress_total,
     derived.progress_unit,
+    metadataJson,
     stamp,
     stamp,
   ).run();
@@ -431,6 +475,54 @@ export async function ensureShelfForBook(
     book: updatedBook,
     shelf_item: normalizeShelfItem(shelfRow!),
     created: true,
+  };
+}
+
+/**
+ * Links existing active unlinked books to obvious shelf matches or creates private
+ * canonical shelf_items rows (published = 0, image_url = NULL, reading_format = "file").
+ */
+export async function backfillUnlinkedBooks(
+  env: Env,
+  now = new Date(),
+): Promise<{ matched: number; created: number; total_processed: number; remaining_unlinked: number }> {
+  const stamp = now.toISOString();
+  const [unlinkedRes, takenRes] = await Promise.all([
+    env.DB.prepare("SELECT * FROM books WHERE deleted_at IS NULL AND shelf_item_id IS NULL ORDER BY added_at ASC").all<BookRow>(),
+    env.DB.prepare("SELECT DISTINCT shelf_item_id FROM books WHERE deleted_at IS NULL AND shelf_item_id IS NOT NULL").all<{ shelf_item_id: number }>(),
+  ]);
+  const taken = new Set<number>(takenRes.results.map((r) => r.shelf_item_id));
+  let matched = 0;
+  let created = 0;
+
+  for (const book of unlinkedRes.results) {
+    const matchedId = await matchShelfItem(env, book.title, book.author);
+    if (matchedId !== null && !taken.has(matchedId)) {
+      await env.DB.prepare("UPDATE books SET shelf_item_id = ?, updated_at = ? WHERE id = ?")
+        .bind(matchedId, stamp, book.id).run();
+      taken.add(matchedId);
+      matched += 1;
+    } else {
+      const status = book.status === "finished" || book.progress >= 0.995
+        ? "completed"
+        : book.status === "reading" || book.progress > 0
+          ? "reading"
+          : "library";
+      const result = await ensureShelfForBook(env, book, { status, readingFormat: "file" }, now);
+      if (result.book.shelf_item_id != null) taken.add(result.book.shelf_item_id);
+      created += 1;
+    }
+  }
+
+  const remaining = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM books WHERE deleted_at IS NULL AND shelf_item_id IS NULL",
+  ).first<{ n: number }>();
+
+  return {
+    matched,
+    created,
+    total_processed: matched + created,
+    remaining_unlinked: remaining?.n ?? 0,
   };
 }
 

@@ -22,6 +22,7 @@ import {
   MAX_BOOK,
   type BookRow,
   type UploadRow,
+  backfillUnlinkedBooks,
   ensureShelfForBook,
   existingBook,
   findBySha,
@@ -231,6 +232,16 @@ openApiRegistry.registerPath({
   responses: structuredOkResponses(statsSchema),
 });
 openApiRegistry.registerPath({
+  method: "post", path: "/v1/books/backfill-shelf", tags: [TAG], summary: "Link or create private shelf entries for unlinked books", security: authSecurity,
+  description: "Idempotently matches active unlinked books to obvious shelf entries or creates private canonical shelf_items rows (published: false, image_url: null, reading_format: file).",
+  responses: structuredOkResponses(z.object({
+    matched: z.number().int(),
+    created: z.number().int(),
+    total_processed: z.number().int(),
+    remaining_unlinked: z.number().int(),
+  })),
+});
+openApiRegistry.registerPath({
   method: "post", path: "/v1/books/uploads", tags: [TAG], summary: "Start uploading a book (or find it already there)", security: authSecurity,
   description: "201 with the upload; 200 with {duplicate: book} when a book with this SHA-256 exists (a deleted one is brought back, "
     + "restored: true). An unfinished upload of the same file is answered again with its uploaded_parts.",
@@ -357,6 +368,11 @@ app.get("/stats", async (c) => {
   return ok(c, { year, tz, ...rest });
 });
 
+app.post("/backfill-shelf", async (c) => {
+  const result = await backfillUnlinkedBooks(c.env);
+  return ok(c, result);
+});
+
 // MARK: Uploads
 
 app.post("/uploads", async (c) => {
@@ -365,7 +381,22 @@ app.post("/uploads", async (c) => {
   if (!format) return fail(c, 415, "Send an EPUB or a PDF", { code: "unsupported" });
   privateBucket(c.env);
   const existing = await existingBook(c.env, input.sha256);
-  if (existing) return ok(c, { duplicate: presentBook(c.env, existing.book), restored: existing.restored });
+  if (existing) {
+    let book = existing.book;
+    if (existing.restored && book.shelf_item_id == null) {
+      const status = book.status === "finished" || book.progress >= 0.995
+        ? "completed"
+        : book.status === "reading" || book.progress > 0
+          ? "reading"
+          : "library";
+      const ensured = await ensureShelfForBook(c.env, book, { status, readingFormat: "file" });
+      book = ensured.book;
+      if (ensured.created && book.shelf_item_id != null) {
+        later(c)?.(fillBookCatalog(c.env.DB, book.shelf_item_id).catch(() => undefined));
+      }
+    }
+    return ok(c, { duplicate: presentBook(c.env, book), restored: existing.restored });
+  }
   const resumable = await resumableUpload(c.env, input.sha256, input.size);
   if (resumable) {
     const parts = await uploadedParts(c.env, resumable.id);
@@ -425,7 +456,10 @@ app.post("/uploads/:upload_id/complete", async (c) => {
     await bucket.delete(upload.file_key);
     return fail(c, 400, `The parts add up to ${object.size} bytes, not ${upload.size}`);
   }
-  const book = await insertBook(c.env, upload, object.size, input.metadata);
+  const { book, shelfCreated } = await insertBook(c.env, upload, object.size, input.metadata);
+  if (shelfCreated && book.shelf_item_id != null) {
+    later(c)?.(fillBookCatalog(c.env.DB, book.shelf_item_id).catch(() => undefined));
+  }
   return ok(c, presentBook(c.env, book), 201);
 });
 
