@@ -1445,6 +1445,11 @@ export async function listActionPlans(env: Env, limit = 20): Promise<AgentAction
   return (results ?? []).map((row) => publicPlan(presentPlanRow(row)));
 }
 
+export async function getActionPlan(env: Env, id: string): Promise<AgentActionPlan | null> {
+  const row = await env.DB.prepare("SELECT * FROM agent_action_plans WHERE id = ?").bind(id).first<Record<string, unknown>>();
+  return row ? publicPlan(presentPlanRow(row)) : null;
+}
+
 async function loadPlanRow(env: Env, id: string): Promise<AgentActionPlan> {
   const row = await env.DB.prepare("SELECT * FROM agent_action_plans WHERE id = ?").bind(id).first<Record<string, unknown>>();
   if (!row) throw new DocumentError("Action plan not found", 404);

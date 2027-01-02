@@ -14,6 +14,7 @@ import { writingPassages } from "../services/writing-signal";
 import { isScopedClientToken } from "../middleware/auth";
 import { runOsAgent } from "../services/os-agent";
 import { cancelActionPlan, executeActionPlan, listActionPlans, undoActionPlan } from "../services/os-actions";
+import { actOnProposal, dismissProposal, listSpecialistProposals, maybeRunSpecialists, undoProposal } from "../services/specialists";
 import { DocumentError } from "../services/documents";
 
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Private intelligence");
@@ -695,6 +696,202 @@ app.post("/actions/:id/cancel", async (c) => {
   const { id } = parse(actionIdParams, c.req.param());
   try {
     return ok(c, await cancelActionPlan(c.env, id));
+  } catch (err) {
+    if (err instanceof DocumentError) return fail(c, err.status, err.message);
+    throw err;
+  }
+});
+
+// ---- Quiet Background Specialist Proposals ----
+
+const proposalSchema = z.object({
+  id: z.string(),
+  specialist: z.enum(["inbox_decay", "places_unnamed", "idea_threads", "body_baseline", "money_baseline"]),
+  fingerprint: z.string(),
+  priority: z.number().int(),
+  title: z.string(),
+  detail: z.string(),
+  scope_label: z.string(),
+  space: z.string(),
+  plan_id: z.string().nullable(),
+  plan: actionPlanSchema.nullable(),
+  payload: z.record(z.string(), z.unknown()).nullable(),
+  open_target: openTargetSchema.nullable(),
+  status: z.enum(["pending", "acted", "dismissed", "expired", "undone"]),
+  created_at: z.string(),
+  updated_at: z.string(),
+  acted_at: z.string().nullable(),
+  dismissed_at: z.string().nullable(),
+  snooze_until: z.string().nullable(),
+});
+
+const outcomeSchema = z.object({
+  specialist: z.string(),
+  pending: count,
+  acted: count,
+  dismissed: count,
+  undone: count,
+  expired: count,
+  acceptance_rate: z.number().min(0).max(1).nullable(),
+  last_run_at: z.string().nullable(),
+  last_status: z.string().nullable(),
+});
+
+const proposalListSchema = z.object({
+  proposals: z.array(proposalSchema),
+  outcomes: z.array(outcomeSchema),
+  last_run_at: z.string().nullable(),
+});
+
+const runSpecialistsBody = z.object({
+  force: z.boolean().default(true),
+  tz: z.string().min(1).max(80).optional(),
+}).strict().optional();
+
+const actProposalBody = z.object({
+  step_ids: z.array(z.string().min(1).max(64)).max(32).optional(),
+  name: z.string().trim().min(1).max(160).optional(),
+  kind: z.enum(["home", "work", "school", "gym", "cafe", "restaurant", "park", "other", "hidden"]).optional(),
+  privacy: z.enum(["normal", "sensitive", "hidden"]).optional(),
+}).strict().optional();
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/intelligence/proposals",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "List active quiet specialist proposals and acceptance outcomes (money omitted unless ?money=1)",
+  request: { query: z.object({ money: z.string().optional() }) },
+  responses: structuredOkResponses(proposalListSchema),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/proposals/run",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Run quiet zero-LLM specialist detectors and return refreshed proposals",
+  request: { body: openApiJsonRequestBody(runSpecialistsBody) },
+  responses: structuredOkResponses(z.object({
+    skipped: z.boolean(),
+    results: z.record(z.string(), z.string()),
+    proposals: z.array(proposalSchema),
+    outcomes: z.array(outcomeSchema),
+    last_run_at: z.string().nullable(),
+  })),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/proposals/{id}/act",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Confirm/act on a quiet specialist proposal (executes linked action plan or names unnamed place cluster)",
+  request: { params: actionIdParams, body: openApiJsonRequestBody(actProposalBody) },
+  responses: structuredOkResponses(z.object({
+    proposal: proposalSchema,
+    plan: actionPlanSchema.nullable(),
+    affected_spaces: z.array(z.string()),
+    can_undo: z.boolean(),
+  })),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/proposals/{id}/dismiss",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Dismiss a specialist proposal and snooze the same fingerprint",
+  request: { params: actionIdParams },
+  responses: structuredOkResponses(z.object({ proposal: proposalSchema })),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/proposals/{id}/undo",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Revert an acted specialist proposal",
+  request: { params: actionIdParams },
+  responses: structuredOkResponses(z.object({
+    proposal: proposalSchema,
+    plan: actionPlanSchema.nullable(),
+    affected_spaces: z.array(z.string()),
+  })),
+});
+
+app.get("/proposals", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot read specialist proposals");
+  }
+  const includeMoney = c.req.query("money") === "1" || c.req.query("money") === "true";
+  return ok(c, await listSpecialistProposals(c.env, { includeMoney }));
+});
+
+app.post("/proposals/run", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot run specialist detectors");
+  }
+  let force = true;
+  let tz: string | undefined;
+  const raw = await c.req.text();
+  if (raw.trim()) {
+    let json: unknown;
+    try { json = JSON.parse(raw); } catch { return fail(c, 400, "Invalid JSON body"); }
+    const parsed = parse(runSpecialistsBody, json);
+    if (parsed) { force = parsed.force; tz = parsed.tz; }
+  }
+  const run = await maybeRunSpecialists(c.env, Date.now(), { force, tz });
+  const includeMoney = c.req.query("money") === "1" || c.req.query("money") === "true";
+  const listed = await listSpecialistProposals(c.env, { includeMoney });
+  return ok(c, { ...run, ...listed });
+});
+
+app.post("/proposals/:id/act", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot act on specialist proposals");
+  }
+  const { id } = parse(actionIdParams, c.req.param());
+  let parsed: { step_ids?: string[]; name?: string; kind?: string; privacy?: string } = {};
+  const raw = await c.req.text();
+  if (raw.trim()) {
+    let json: unknown;
+    try { json = JSON.parse(raw); } catch { return fail(c, 400, "Invalid JSON body"); }
+    parsed = parse(actProposalBody, json) ?? {};
+  }
+  try {
+    return ok(c, await actOnProposal(c.env, id, parsed));
+  } catch (err) {
+    if (err instanceof DocumentError) return fail(c, err.status, err.message);
+    throw err;
+  }
+});
+
+app.post("/proposals/:id/dismiss", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot dismiss specialist proposals");
+  }
+  const { id } = parse(actionIdParams, c.req.param());
+  try {
+    return ok(c, await dismissProposal(c.env, id));
+  } catch (err) {
+    if (err instanceof DocumentError) return fail(c, err.status, err.message);
+    throw err;
+  }
+});
+
+app.post("/proposals/:id/undo", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot undo specialist proposals");
+  }
+  const { id } = parse(actionIdParams, c.req.param());
+  try {
+    return ok(c, await undoProposal(c.env, id));
   } catch (err) {
     if (err instanceof DocumentError) return fail(c, err.status, err.message);
     throw err;
