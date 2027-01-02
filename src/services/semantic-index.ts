@@ -569,6 +569,8 @@ export async function semanticStatus(env: Env) {
     embedding_version: EMBED_MODEL_VERSION,
     classifier_model: clef,
     synthesis_model: env.OS_ASK_MODEL?.trim() || briefModel,
+    agent_model: env.OS_AGENT_MODEL?.trim() || "zai/glm-5.4",
+    deep_model: env.OS_DEEP_MODEL?.trim() || "moonshotai/kimi-k3.1-pro",
     synthesis_provider: "vercel-ai-gateway:token-pass",
     synthesis_configured: Boolean(env.OS_TOKEN_PASS_KEY),
     workers_ai_configured: Boolean(env.AI),

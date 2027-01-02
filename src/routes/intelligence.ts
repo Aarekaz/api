@@ -11,6 +11,10 @@ import { semanticStatus, syncSemanticIndex } from "../services/semantic-index";
 import { ideaThreads } from "../services/idea-threads";
 import { resonateWithPage } from "../services/resonate";
 import { writingPassages } from "../services/writing-signal";
+import { isScopedClientToken } from "../middleware/auth";
+import { runOsAgent } from "../services/os-agent";
+import { cancelActionPlan, executeActionPlan, listActionPlans, undoActionPlan } from "../services/os-actions";
+import { DocumentError } from "../services/documents";
 
 const app = appErrors(new Hono<{ Bindings: Env }>(), "Private intelligence");
 const query = z.object({ tz: z.string().min(1).max(80) });
@@ -325,6 +329,8 @@ const modelsResponse = z.object({
   embedding_version: z.string(),
   classifier_model: z.string(),
   synthesis_model: z.string(),
+  agent_model: z.string().optional(),
+  deep_model: z.string().optional(),
   synthesis_provider: z.string(),
   synthesis_configured: z.boolean(),
   workers_ai_configured: z.boolean(),
@@ -467,6 +473,232 @@ app.get("/threads", async (c) => {
     limit,
     label: true,
   }));
+});
+
+// ---- Unified OS Action Layer & Tool-Calling Agent ----
+
+const openTargetSchema = z.object({
+  space: z.string(),
+  item_id: z.string().optional(),
+  date: z.string().optional(),
+  label: z.string(),
+});
+
+const actionStepSchema = z.object({
+  id: z.string(),
+  tool: z.string(),
+  space: z.string(),
+  title: z.string(),
+  detail: z.string(),
+  scope_label: z.string(),
+  reversible: z.boolean(),
+  args: z.record(z.string(), z.unknown()),
+  status: z.enum(["proposed", "done", "failed", "skipped", "undone"]),
+  result_id: z.string().optional(),
+  error: z.string().optional(),
+  open_target: openTargetSchema.optional(),
+});
+
+const actionPlanSchema = z.object({
+  id: z.string(),
+  prompt: z.string(),
+  model: z.string(),
+  status: z.enum(["proposed", "executed", "partial", "undone", "cancelled"]),
+  steps: z.array(actionStepSchema),
+  created_at: z.string(),
+  executed_at: z.string().nullable(),
+  undone_at: z.string().nullable(),
+});
+
+const agentRequest = z.object({
+  prompt: z.string().trim().min(1).max(2000),
+  history: z.array(z.object({
+    role: z.enum(["user", "assistant"]),
+    content: z.string().max(4000),
+  })).max(16).optional(),
+  tier: z.enum(["control", "fast", "deep"]).default("control"),
+  tz: z.string().min(1).max(80).optional(),
+  sources: z.array(z.string().min(1).max(40)).max(20).optional(),
+  journal: z.boolean().default(false),
+  money: z.boolean().default(false),
+  page_context: pageContextSchema.optional(),
+}).strict();
+
+const agentResponse = z.object({
+  answer: z.string(),
+  model: z.string(),
+  tier: z.enum(["control", "fast", "deep"]),
+  provider: z.enum(["token-pass"]),
+  tools_used: z.array(z.object({
+    name: z.string(),
+    kind: z.enum(["read", "write", "navigate"]),
+    summary: z.string(),
+  })),
+  plan: actionPlanSchema.nullable(),
+  open_targets: z.array(openTargetSchema),
+  citations: z.array(z.object({
+    index: z.number().int().positive(),
+    kind: z.string(),
+    id: z.string(),
+    title: z.string(),
+    document_id: z.string().optional(),
+  })),
+  links: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    site: z.string().nullable(),
+    excerpt: z.string(),
+  })),
+  photos: z.array(z.object({
+    id: z.number().int(),
+    title: z.string().nullable(),
+    location: z.string().nullable(),
+    description: z.string().nullable(),
+    shot_at: z.string().nullable(),
+    thumb_url: z.string().nullable(),
+  })),
+  days: z.array(z.object({
+    date: z.string(),
+    label: z.string(),
+  })),
+});
+
+const actionIdParams = z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) });
+const executeBody = z.object({
+  step_ids: z.array(z.string().min(1).max(64)).max(32).optional(),
+}).strict().optional();
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/agent",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Run the multi-space tool-calling OS agent (read-only during planning; writes become reviewable plans)",
+  request: { body: openApiJsonRequestBody(agentRequest) },
+  responses: structuredOkResponses(agentResponse),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/intelligence/actions",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "List recent proposed, executed, and undone agent action plans",
+  responses: structuredOkResponses(z.object({ plans: z.array(actionPlanSchema) })),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/actions/{id}/execute",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Confirm and execute selected steps of a proposed agent action plan",
+  request: { params: actionIdParams, body: openApiJsonRequestBody(executeBody) },
+  responses: structuredOkResponses(z.object({
+    plan: actionPlanSchema,
+    affected_spaces: z.array(z.string()),
+    can_undo: z.boolean(),
+    open_target: openTargetSchema.nullable(),
+  })),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/actions/{id}/undo",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Revert executed steps of an agent action plan in reverse order",
+  request: { params: actionIdParams },
+  responses: structuredOkResponses(z.object({
+    plan: actionPlanSchema,
+    affected_spaces: z.array(z.string()),
+  })),
+});
+
+openApiRegistry.registerPath({
+  method: "post",
+  path: "/v1/intelligence/actions/{id}/cancel",
+  tags: ["Practice"],
+  security: authSecurity,
+  summary: "Cancel a proposed agent action plan",
+  request: { params: actionIdParams },
+  responses: structuredOkResponses(z.object({ plan: actionPlanSchema })),
+});
+
+app.post("/agent", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot run the OS control agent");
+  }
+  const input = await body(c, agentRequest);
+  if (input.tz) {
+    try { dayInZone(input.tz); } catch { return fail(c, 400, "Unknown time zone"); }
+  }
+  try {
+    return ok(c, await runOsAgent(c.env, input));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Agent unavailable";
+    if (/not configured/i.test(msg)) return fail(c, 503, msg);
+    return fail(c, 502, msg);
+  }
+});
+
+app.get("/actions", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot read OS action plans");
+  }
+  const limit = Math.min(Math.max(Number(c.req.query("limit")) || 20, 1), 50);
+  return ok(c, { plans: await listActionPlans(c.env, limit) });
+});
+
+app.post("/actions/:id/execute", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot execute OS action plans");
+  }
+  const { id } = parse(actionIdParams, c.req.param());
+  let stepIds: string[] | undefined;
+  const raw = await c.req.text();
+  if (raw.trim()) {
+    let json: unknown;
+    try { json = JSON.parse(raw); } catch { return fail(c, 400, "Invalid JSON body"); }
+    stepIds = parse(executeBody, json)?.step_ids;
+  }
+  try {
+    return ok(c, await executeActionPlan(c.env, id, stepIds));
+  } catch (err) {
+    if (err instanceof DocumentError) return fail(c, err.status, err.message);
+    throw err;
+  }
+});
+
+app.post("/actions/:id/undo", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot undo OS action plans");
+  }
+  const { id } = parse(actionIdParams, c.req.param());
+  try {
+    return ok(c, await undoActionPlan(c.env, id));
+  } catch (err) {
+    if (err instanceof DocumentError) return fail(c, err.status, err.message);
+    throw err;
+  }
+});
+
+app.post("/actions/:id/cancel", async (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (isScopedClientToken(c)) {
+    return fail(c, 403, "Scoped capture tokens cannot cancel OS action plans");
+  }
+  const { id } = parse(actionIdParams, c.req.param());
+  try {
+    return ok(c, await cancelActionPlan(c.env, id));
+  } catch (err) {
+    if (err instanceof DocumentError) return fail(c, err.status, err.message);
+    throw err;
+  }
 });
 
 export default app;

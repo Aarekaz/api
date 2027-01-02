@@ -4,6 +4,8 @@ export interface Env {
   DISCOVER_COMPARE?: string;
   OS_TOKEN_PASS_KEY?: string;
   OS_ASK_MODEL?: string;
+  OS_AGENT_MODEL?: string;
+  OS_DEEP_MODEL?: string;
   R2_BUCKET: R2Bucket;
   /** Private bucket (no public domain): journal photos, note photos (notes/), backups. */
   R2_PRIVATE?: R2Bucket;
