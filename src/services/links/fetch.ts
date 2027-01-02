@@ -1,10 +1,11 @@
 import type { Env } from "../../types/env";
 import { uniqueSlug } from "../documents";
 import { slugify, ulid } from "../documents-core";
-import { type Article, canonicalUrl, cleanTitle, extractArticle, isAvatar } from "./extract";
+import { type Article, canonicalUrl, cleanTitle, extractArticle, EXTRACTOR_VERSION, isAvatar } from "./extract";
 import { describeNonArticle, describeXSource } from "./nonarticles";
 import { checkedArticle } from "./integrity";
 import { extractTrailArticle, siteOf, trailTitle } from "../discover/sources";
+import { mirrorArticleMedia } from "./media";
 import {
   archivedSource, bodyHash, discardSource, enqueue, finishJob, importJob, laterAt, PENDING, storeSource, WEEK,
   type ArticleSource, type ImportJob,
@@ -68,17 +69,27 @@ async function readPage(response: Response): Promise<string> {
 }
 
 function plain(text: string) {
-  // The reader draws list markers itself. A selection spanning several list
-  // items contains only their words, with no Markdown numbering.
-  return text.replace(/^(?:\d+\.|[-*])\s+/gm, "")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>]/g, "").replace(/\s+/g, " ").trim();
+  // The reader draws list markers and punctuation spacing itself. Fold those so
+  // highlights and prose integrity checks survive legitimate Markdown upgrades.
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*(?:\s+"(?:\\.|[^"])*")?\)/g, "$1")
+    .replace(/^\s*(?:> ?)*(?:\d+\.|[-*])\s+/gm, "")
+    .replace(/^\s*(?:> ?)+/gm, "")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/[*_`#>~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizedProse(text: string) {
+  return plain(text).replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
 }
 
 // Preserve the old copy when a source cuts off early, or drops a marked
 // passage. Even an accepted revision keeps the previous body in history.
 async function losesText(env: Env, link: LinkRow, next: string): Promise<boolean> {
   if (!link.body || link.body === next) return false;
-  const before = plain(link.body), after = plain(next);
+  const before = normalizedProse(link.body), after = normalizedProse(next);
   if (!after || (after.length < before.length && before.startsWith(after))) return true;
   if (linkKind(link.url) === "post") {
     // A partial response can have all the prose but none of the attachments.
@@ -91,7 +102,7 @@ async function losesText(env: Env, link: LinkRow, next: string): Promise<boolean
     "SELECT text FROM highlights WHERE document_id = ? AND deleted_at IS NULL AND text != ''",
   ).bind(link.id).all<{ text: string }>();
   return results.some(({ text }) => {
-    const quote = plain(text);
+    const quote = normalizedProse(text);
     return quote && before.includes(quote) && !after.includes(quote);
   });
 }
@@ -139,16 +150,18 @@ function canArchive(url: string) {
   return linkKind(url) === "article" || isXPost(url);
 }
 
-// Rechecks may add missing content, but must never replace existing paragraphs,
-// code or pictures with a different edition of the same URL.
-function containsSavedBlocks(before: string, after: string) {
-  let position = 0;
+// Semantic prose retention check: rejects replacements that drop or swap a real
+// saved paragraph, while allowing legitimate extractor upgrades (fixed quote
+// spacing, un-flattened nested blockquotes/lists, restored links/code fences).
+export function preservesSavedProse(before: string, after: string): boolean {
+  const afterNorm = normalizedProse(after);
+  let cursor = 0;
   for (const block of before.split(/\n{2,}/)) {
-    const saved = block.trim();
-    if (!saved) continue;
-    const start = after.indexOf(saved, position);
+    const saved = normalizedProse(block);
+    if (saved.length < 20) continue;
+    const start = afterNorm.indexOf(saved, cursor);
     if (start < 0) return false;
-    position = start + saved.length;
+    cursor = start + saved.length;
   }
   return true;
 }
@@ -190,7 +203,8 @@ export async function fetchArticle(env: Env, id: string, now = new Date(), page?
   const stamp = now.toISOString();
   const managed = canArchive(link.url);
   const job = scheduled ?? (managed && env.R2_PRIVATE ? await importJob(env, id) : null);
-  const audit = !!scheduled && scheduled.state !== "pending";
+  const upgrade = !!job && (job.extractor_version ?? 1) < EXTRACTOR_VERSION;
+  const audit = !!scheduled && scheduled.state !== "pending" && !!scheduled.source_key;
   let newKey: string | null = null;
   let source: ArticleSource | undefined;
   try {
@@ -210,7 +224,19 @@ export async function fetchArticle(env: Env, id: string, now = new Date(), page?
     }
     const replay = audit ? await archivedSource(env, scheduled) : undefined;
     if (audit && !replay) throw new Error("Archive unavailable");
-    const { article: fresh, incomplete } = await readArticle(link, value => { source = value; }, page, replay ?? undefined);
+    const { article: extracted, incomplete } = await readArticle(link, value => { source = value; }, page, replay ?? undefined);
+    // Mirror external article images into R2_PRIVATE (no-op when R2 head isn't available).
+    // On follow-up passes for already-upgraded articles with >25 images, continue from
+    // link.body so images 1-25 aren't re-fetched on every tick.
+    const mediaInput = !upgrade && audit && extracted.markdown === link.body
+      ? null
+      : (!upgrade && job?.state === "pending" && link.body?.includes("/v1/links/media/") && preservesSavedProse(extracted.markdown, link.body)
+        ? link.body
+        : extracted.markdown);
+    const mirrored = managed && !incomplete && mediaInput !== null
+      ? await mirrorArticleMedia(env, mediaInput, source?.kind === "html" ? source.url : link.url)
+      : { markdown: extracted.markdown, pending: false };
+    const fresh: Article = mirrored.markdown === extracted.markdown ? extracted : { ...extracted, markdown: mirrored.markdown };
     if (managed && fresh.markdown.length > 950_000) throw new Error(TOO_LARGE);
     if (managed && link.body) {
       if (await losesText(env, link, fresh.markdown)) throw new Error("Saved copy kept");
@@ -220,7 +246,7 @@ export async function fetchArticle(env: Env, id: string, now = new Date(), page?
       // survive a full render. The highlight and attachment guards still apply.
       const preview = job?.body_hash && job.state !== "ready" && !incomplete &&
         (link.body.split(/\s+/).length < 15 || link.body.includes("[Read the whole post on X]("));
-      if (job && !preview && !containsSavedBlocks(link.body, fresh.markdown)) {
+      if (job && !preview && !preservesSavedProse(link.body, fresh.markdown)) {
         throw new Error("Saved copy kept");
       }
     }
@@ -237,9 +263,9 @@ export async function fetchArticle(env: Env, id: string, now = new Date(), page?
         archiveFailed = true;
       }
     }
-    const finished = job ? finishJob(env, link, now, job, newKey, await bodyHash(article.markdown), incomplete || archiveFailed, audit) : null;
+    const finished = job ? finishJob(env, link, now, job, newKey, await bodyHash(article.markdown), incomplete || archiveFailed || mirrored.pending, audit && !upgrade) : null;
     const error = finished ? finished.error : incomplete ? THIN_PAGE : null;
-    if (audit && finished && article.markdown === link.body && error === link.fetch_error) {
+    if (audit && !upgrade && finished && article.markdown === link.body && error === link.fetch_error) {
       await finished.statement.run();
       return link;
     }

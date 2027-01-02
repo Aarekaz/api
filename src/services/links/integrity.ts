@@ -4,15 +4,25 @@ import {
   type Article,
 } from "./extract";
 
-// Read the source independently of the paragraph extractor. Keep one ordered
-// stream of visible blocks rather than building a DOM of a multi-MB paper.
+// Read the source independently of the extractor. Keep one ordered stream of
+// visible blocks (including <figcaption>!) rather than building a DOM of a multi-MB paper.
 type Block = { md: string; kind: "text" | "prose" | "media" | "unresolved" };
-const boundary = /^(?:div|article|main|section|p|blockquote|h[1-6]|li|ul|ol|dl|dt|dd|figure|td|th|tr)$/;
-const skip = /^(?:head|script|style|noscript|template|svg|nav|header|footer|aside|form|button|figcaption|select|textarea)$/;
+const boundary = /^(?:div|article|main|section|p|blockquote|h[1-6]|li|ul|ol|dl|dt|dd|figure|figcaption|td|th|tr|details|summary)$/;
+const skip = /^(?:head|script|style|noscript|template|svg|nav|header|footer|aside|form|button|select|textarea)$/;
 const furniture = /(?:^|[\s_-])(?:nav|navbar|navigation|byline|form|sharedaddy|book-callout|post-tags|l-gutter|menu|sidebar|footer|comments?|recommendations?|related|share|subscribe|signup|social|advertisement|ads|promo|cookie|modal|toolbar|breadcrumbs?)(?:[\s_-]|$)/i;
 const special = /^(?:math|d-math|table|pre|video|audio|iframe)$/;
 
 const gate = /^(?:(?:subscribe|register|sign in|log in|become a (?:paid )?(?:member|subscriber)) (?:now )?to (?:continue reading|keep reading|unlock (?:this|the)|read (?:the rest|the full))|(?:this|the) (?:article|post|story) is (?:only )?(?:available )?(?:for|to) (?:paid |premium )?(?:subscribers|members)|you(?:'ve| have|’ve) reached your (?:free )?article limit)\b/i;
+
+function preCodeLines(raw: string): string {
+  return decodeEntities(
+    raw
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(?:div|p|tr|li)>/gi, "\n")
+      .replace(/<\/span>(?=\s*<span\b[^>]*\b(?:line|code-line|token-line|hljs-ln-line|ec-line)\b)/gi, "\n")
+      .replace(/<[^>]+>/g, ""),
+  ).replace(/\r\n?/g, "\n").trimEnd();
+}
 
 function sourceBlocks(html: string, url: string) {
   const blocks: Block[] = [];
@@ -72,7 +82,7 @@ function sourceBlocks(html: string, url: string) {
         tag = name;
       } else if (name === "br") {
         text += " ";
-      } else if (/^(?:a|b|strong|em|i)$/.test(name)) {
+      } else if (/^(?:a|b|strong|em|i|code|del|s)$/.test(name)) {
         text += html.slice(parser.startIndex, parser.endIndex + 1);
       }
     },
@@ -99,10 +109,10 @@ function sourceBlocks(html: string, url: string) {
           } else {
             formula = true;
             const mark = name === "math" ? "$" : "`";
-            text += mark + tex.replace(/</g, "&lt;").replace(/>/g, "&gt;") + mark;
+            text += mark + tex + mark;
           }
         } else if (name === "pre" || name === "code") {
-          const code = decodeEntities(raw.replace(/<[^>]+>/g, "")).trimEnd();
+          const code = preCodeLines(raw);
           if (code.trim()) { flush(); add("```\n" + code + "\n```", "media"); }
         } else if (name === "table") {
           const md = tableMarkdown(raw, url);
@@ -128,7 +138,7 @@ function sourceBlocks(html: string, url: string) {
         }
         tag = "";
         direct = false;
-      } else if (/^(?:a|b|strong|em|i)$/.test(name)) {
+      } else if (/^(?:a|b|strong|em|i|code|del|s)$/.test(name)) {
         text += "</" + name + ">";
       }
     },
@@ -139,11 +149,19 @@ function sourceBlocks(html: string, url: string) {
 }
 
 function key(md: string): string {
-  // A div fallback may have already kept the same TeX as a standalone $…$.
+  // Normalize math fences, inline math, indented nested blockquotes/lists, and image titles.
   if (md.startsWith("```math\n")) return "$" + md.slice(8, -4).replace(/\s/g, "") + "$";
   if (md.startsWith("$") && md.endsWith("$")) return md.replace(/\s/g, "");
-  return md.startsWith("```") ? md.replace(/\r\n?/g, "\n") :
-    md.replace(/^(?:#{1,6}|>|-|\d+\.) /, "").replace(/[\s*`_]/g, "");
+  if (md.startsWith("```")) {
+    const inner = md.replace(/^```[^\n]*\n/, "").replace(/\n```$/, "");
+    return inner.replace(/\r\n?/g, "\n").replace(/\s+/g, "");
+  }
+  const img = md.match(/^!\[([^\]]*)\]\((\S+)(?:\s+"(?:\\.|[^"])*")?\)$/);
+  if (img) return `img:${img[2]}`;
+  return md
+    .replace(/^\s*(?:> ?)*(?:#{1,6}|-|\*|\d+\.)\s+/gm, "")
+    .replace(/^\s*(?:> ?)+/gm, "")
+    .replace(/[\s*`_~]/g, "");
 }
 
 // Some Next.js pages serve only a shell plus a collection of public Markdown
@@ -206,7 +224,7 @@ function activeBlogPost(html: string, url: string, title: string | null): string
 
 function withBody(article: Article, markdown: string): Article {
   if (markdown.length > 950_000) throw new Error("Article exceeds the saved text limit");
-  const words = markdown.replace(/!\[[^\]]*\]\([^)]+\)/g, "").split(/\s+/).filter(Boolean).length;
+  const words = markdown.replace(/!\[[^\]]*\]\([^)]*(?:\s+"(?:\\.|[^"])*")?\)/g, "").split(/\s+/).filter(Boolean).length;
   return { ...article, markdown, words };
 }
 
@@ -222,8 +240,8 @@ export function checkedArticle(html: string, url: string): { article: Article; i
   for (const block of article.markdown.split("\n\n")) {
     if (fenced) original[original.length - 1] += "\n\n" + block;
     else if (block) original.push(block);
-    if (block.startsWith("```")) fenced = true;
-    if (block.endsWith("\n```")) fenced = false;
+    if (/^\s*```/.test(block)) fenced = true;
+    if (/\n\s*```\s*$/.test(block) || (block.startsWith("```") && block.endsWith("\n```"))) fenced = false;
   }
   const keys = original.map(key);
   const index = new Map<string, number>();
@@ -231,7 +249,7 @@ export function checkedArticle(html: string, url: string): { article: Article; i
   const title = key(article.title || "");
   const body = keys.join("");
   const restored = new Set<string>();
-  const prose = (s: string) => s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[^\p{L}\p{N}]/gu, "");
+  const prose = (s: string) => s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/!\[([^\]]*)\]\([^)]*(?:\s+"((?:\\.|[^"])*)")?\)/g, "$1$2").replace(/[^\p{L}\p{N}]/gu, "");
   let visible: string | undefined;
   const output: string[] = [];
   let from = 0, incomplete = gated, recovered = false, probes = 0;
@@ -244,16 +262,19 @@ export function checkedArticle(html: string, url: string): { article: Article; i
       continue;
     }
     if (kind === "text" || k === title || restored.has(k)) continue;
-    // Avoid a quadratic search on pathological pages containing thousands of
-    // unmatched fragments. Never mark a copy complete if the audit was cut short.
     if (++probes * body.length > 80_000_000) { incomplete = true; break; }
     if (article.markdown.includes(md) || body.includes(k)) continue;
-    if (kind === "prose") {
+    // Check image URL directly so title/caption differences don't duplicate an image.
+    if (k.startsWith("img:") && article.markdown.includes(k.slice(4))) continue;
+    // Check code block core directly (language tags or fence length may differ).
+    if (md.startsWith("```") && !md.startsWith("```math\n")) {
+      const codeCore = k;
+      if (codeCore && body.includes(codeCore)) continue;
+    }
+    if (kind === "prose" || kind === "media") {
       const words = prose(md);
       visible ??= prose(article.markdown);
-      if (visible.includes(words)) continue;
-      // A paragraph may include inline interactive or accessibility text which
-      // is deliberately absent from this independent pass.
+      if (words && visible.includes(words)) continue;
       const current = original[from];
       if (current && words.length >= 60) {
         const saved = prose(current);

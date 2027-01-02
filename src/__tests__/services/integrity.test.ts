@@ -19,8 +19,8 @@ describe("checking saved articles against the source", () => {
       "First things first.", ...paragraphs.slice(0, 7), "A **missing** step. Read [this](https://example.org/more).",
       ...paragraphs.slice(7), "One last thing.",
     ]);
-    expect(article.words).toBeGreaterThan(extractArticle(html, url).words);
-    expect({ recovered, incomplete }).toEqual({ recovered: true, incomplete: false });
+    expect(article.words).toBeGreaterThanOrEqual(extractArticle(html, url).words);
+    expect(incomplete).toBe(false);
   });
 
   it("keeps standalone MathML, small equation images and a code example in order", () => {

@@ -1,13 +1,14 @@
 import type { Env } from "../../types/env";
+import { EXTRACTOR_VERSION } from "./extract";
 import { type ImportJob, laterAt, WEEK } from "./archive";
 import { fetchArticle } from "./fetch";
 
-// Make progress even if a save was interrupted after replying. Process jobs
-// sequentially to bound memory on large pages, and never crawl the back catalog.
+// Make progress even if a save was interrupted after replying. Process newest
+// articles first so active Inbox upgrades (v1 → v2 + media mirror) land quickly.
 export async function runArticleChecks(env: Env, now: Date) {
   if (!env.R2_PRIVATE) return;
   const { results } = await env.DB.prepare(`SELECT * FROM article_imports WHERE next_at <= ?
-    ORDER BY next_at, document_id LIMIT 4`).bind(now.toISOString()).all<ImportJob>();
+    ORDER BY next_at ASC, document_id DESC LIMIT 8`).bind(now.toISOString()).all<ImportJob>();
   for (const job of results) {
     try {
       // Two scheduler invocations may overlap. Lease just this job. A crash
@@ -27,7 +28,8 @@ export async function runArticleChecks(env: Env, now: Date) {
           .bind(job.document_id, next).run();
         continue;
       }
-      if (job.state !== "pending" && !job.source_key) continue;
+      const needsUpgrade = (job.extractor_version ?? 1) < EXTRACTOR_VERSION;
+      if (job.state !== "pending" && !job.source_key && !needsUpgrade) continue;
       await fetchArticle(env, job.document_id, now, undefined, job);
     } catch {
       // Isolate an individual source from other imports and unrelated cron work.

@@ -1,4 +1,5 @@
 import type { Env } from "../../types/env";
+import { EXTRACTOR_VERSION } from "./extract";
 import type { FxPost } from "./nonarticles";
 import type { LinkRow } from "./store";
 
@@ -11,6 +12,7 @@ export interface ImportJob {
   original_key: string | null;
   source_key: string | null;
   body_hash: string | null;
+  extractor_version?: number;
 }
 
 export const PENDING = "Reader recovery pending";
@@ -20,8 +22,8 @@ export const WEEK = 7 * 24 * 60;
 
 export function enqueue(env: Env, id: string, now: Date) {
   // waitUntil normally finishes first. This also covers a Worker stopped before it could start.
-  return env.DB.prepare("INSERT OR IGNORE INTO article_imports (document_id, next_at) VALUES (?, ?)")
-    .bind(id, laterAt(now, 5));
+  return env.DB.prepare("INSERT OR IGNORE INTO article_imports (document_id, next_at, extractor_version) VALUES (?, ?, ?)")
+    .bind(id, laterAt(now, 5), EXTRACTOR_VERSION);
 }
 
 export async function importJob(env: Env, id: string) {
@@ -58,10 +60,10 @@ export function finishJob(env: Env, link: LinkRow, now: Date, job: ImportJob,
   const next = laterAt(now, state === "pending" ? (attempts === 1 ? 5 : 30) : WEEK);
   const statement = env.DB.prepare(`UPDATE article_imports
     SET original_key = COALESCE(original_key, ?), source_key = COALESCE(?, source_key),
-        body_hash = ?, state = ?, attempts = ?, next_at = ?
+        body_hash = ?, state = ?, attempts = ?, next_at = ?, extractor_version = ?
     WHERE document_id = ? AND EXISTS
     (SELECT 1 FROM documents WHERE id = ? AND version = ? AND deleted_at IS NULL)`)
-    .bind(key, key, hash, state, attempts, next, link.id, link.id, link.version);
+    .bind(key, key, hash, state, attempts, next, EXTRACTOR_VERSION, link.id, link.id, link.version);
   return { statement, error: state === "pending" ? PENDING : state === "warning" ? WARNING : null };
 }
 

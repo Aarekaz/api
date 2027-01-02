@@ -308,7 +308,7 @@ describe("read later", () => {
     expect(a.title).toBe("Why Agents Need Schemas");
     expect(a.site).toBe("Field Notes");
     expect(a.excerpt).toBe("Tools are product work & deserve care.");
-    expect(a.markdown).toBe("First *real* paragraph that is long enough to count as text.\n\n![A chart](https://www.example.com/img/chart.png)\n\n- One\n\n- Two\n\n> Quoted line\n\n```\nlet a = 1 < 2\n```");
+    expect(a.markdown).toBe("First *real* paragraph that is long enough to count as text.\n\n![A chart](https://www.example.com/img/chart.png \"Fig 1\")\n\n- One\n\n- Two\n\n> Quoted line\n\n```\nlet a = 1 < 2\n```");
     expect(a.image).toBe("https://www.example.com/img/lead.jpg");
     expect(a.icon).toBe("https://example.com/favicon.png");
     expect(a.markdown).not.toContain("Copyright");

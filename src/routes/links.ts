@@ -23,6 +23,7 @@ import { listHighlights, presentHighlight } from "../services/highlights";
 import { isScopedClientToken } from "../middleware/auth";
 import { DAY, dateOnly, isDay } from "../utils/date";
 import { MAX_LINK_FILE, linkFileKey, moveLinkToBooks, saveLinkFile } from "../services/links/files";
+import { EXT_TO_MIME, readerMediaKey } from "../services/links/media";
 import { presentBook, privateBucket } from "../services/books";
 
 // /v1/links: read later. Every link lands in the Inbox; archiving it (when
@@ -455,6 +456,38 @@ app.post("/files", async (c) => {
     words: Number.isFinite(words) ? words : null,
   });
   return c.json(presentLink(link, true), created ? 201 : 200);
+});
+
+openApiRegistry.registerPath({
+  method: "get",
+  path: "/v1/links/media/{name}",
+  tags: [TAG],
+  summary: "A private mirrored article image",
+  security: authSecurity,
+  request: { params: z.object({ name: z.string().openapi({ description: "<sha256>.<ext>" }) }) },
+  responses: { 200: { description: "The image", content: { "image/*": { schema: z.string().openapi({ format: "binary" }) } } } },
+});
+
+/** GET /v1/links/media/<sha256>.<ext>: private content-addressed reader image mirror. */
+app.get("/media/:name", async (c) => {
+  const match = c.req.param("name").match(/^([0-9a-f]{64})\.(png|jpg|jpeg|webp|gif|avif|svg)$/);
+  if (!match) return failWithStatus(c, 404, "Media not found");
+  const [, sha, ext] = match;
+  const filename = `${sha}.${ext}`;
+  const etag = `"${sha}"`;
+  const headers: Record<string, string> = {
+    ETag: etag,
+    "Content-Type": EXT_TO_MIME[ext] ?? "application/octet-stream",
+    "Cache-Control": "private, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
+    ...(ext === "svg" ? { "Content-Security-Policy": "default-src 'none'; sandbox" } : {}),
+  };
+  if (c.req.header("If-None-Match")?.split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  const object = await privateBucket(c.env).get(readerMediaKey(filename));
+  if (!object) return failWithStatus(c, 404, "Media not found");
+  return new Response(object.body, { headers: { ...headers, "Content-Length": String(object.size) } });
 });
 
 /** GET /v1/links/files/<sha256>.pdf: the file, private and immutable (its name is its fingerprint). */
