@@ -13,8 +13,14 @@ export type HighlightKind = typeof HIGHLIGHT_KINDS[number];
 export const HIGHLIGHT_STANCES = ["agree", "disagree", "question", "evidence"] as const;
 export type HighlightStance = typeof HIGHLIGHT_STANCES[number];
 
-/** A book's highlights are filed under this document id. */
+/** A book's highlights are filed under `book:<file_id>` or canonically `shelf:<shelf_item_id>`. */
 export const BOOK_DOCUMENT_PREFIX = "book:";
+export const SHELF_DOCUMENT_PREFIX = "shelf:";
+
+export function shelfIdFromDocumentId(documentId: string): number | null {
+  const match = documentId.match(/^shelf:([1-9]\d*)$/);
+  return match ? Number(match[1]) : null;
+}
 
 export interface HighlightRow {
   id: string; document_id: string; text: string; prefix: string | null; suffix: string | null;
@@ -58,12 +64,15 @@ const PUBLISHED_COLUMN = ", h.published";
 const STANCE_COLUMN = ", h.stance";
 const SELECT = `SELECT h.id, h.document_id, h.text, h.prefix, h.suffix, h.note, h.color, h.created_at, h.updated_at, h.deleted_at,
   h.locator, h.kind AS highlight_kind${PUBLISHED_COLUMN}${STANCE_COLUMN},
-  COALESCE(d.title, b.title) AS title, CASE WHEN b.id IS NOT NULL THEN 'book' ELSE d.kind END AS kind, l.url, l.site
+  COALESCE(d.title, b.title, s.title) AS title,
+  CASE WHEN b.id IS NOT NULL OR s.id IS NOT NULL THEN 'book' ELSE d.kind END AS kind,
+  l.url, l.site
   FROM highlights h
   LEFT JOIN documents d ON d.id = h.document_id
   LEFT JOIN books b ON h.document_id LIKE 'book:%' AND b.id = substr(h.document_id, 6)
+  LEFT JOIN shelf_items s ON h.document_id LIKE 'shelf:%' AND s.id = CAST(substr(h.document_id, 7) AS INTEGER) AND h.document_id = 'shelf:' || s.id AND s.type IN ('book', 'manga')
   LEFT JOIN links l ON l.document_id = h.document_id`;
-const VISIBLE = "h.deleted_at IS NULL AND ((d.id IS NOT NULL AND d.deleted_at IS NULL) OR (b.id IS NOT NULL AND b.deleted_at IS NULL))";
+const VISIBLE = "h.deleted_at IS NULL AND ((d.id IS NOT NULL AND d.deleted_at IS NULL) OR (b.id IS NOT NULL AND b.deleted_at IS NULL) OR s.id IS NOT NULL)";
 
 const beforeBooks = (error: unknown) => error instanceof Error && /no such (table: books|column: (h\.)?(locator|kind))/i.test(error.message);
 
@@ -151,10 +160,28 @@ export function stanceOf(value: unknown, locator?: unknown): HighlightStance | n
 }
 
 /** Highlights newest first: `limit + 1` of them, so the caller can tell another page follows. `after` is the last page's [created_at, id]. */
-export async function listHighlights(env: Env, documentId?: string, limit = 500, after?: [string, string] | null) {
-  const where = (documentId ? "h.document_id = ? AND " : "") + (after ? "(h.created_at < ? OR (h.created_at = ? AND h.id < ?)) AND " : "");
-  const binds: unknown[] = documentId ? [documentId] : [];
-  if (after) binds.push(after[0], after[0], after[1]);
+export async function listHighlights(
+  env: Env,
+  documentId?: string,
+  limit = 500,
+  after?: [string, string] | null,
+  shelfItemId?: number | null,
+) {
+  const parts: string[] = [];
+  const binds: unknown[] = [];
+  if (documentId) {
+    parts.push("h.document_id = ?");
+    binds.push(documentId);
+  }
+  if (shelfItemId) {
+    parts.push("(h.document_id = ? OR (b.id IS NOT NULL AND b.shelf_item_id = ? AND b.deleted_at IS NULL))");
+    binds.push(`${SHELF_DOCUMENT_PREFIX}${shelfItemId}`, shelfItemId);
+  }
+  if (after) {
+    parts.push("(h.created_at < ? OR (h.created_at = ? AND h.id < ?))");
+    binds.push(after[0], after[0], after[1]);
+  }
+  const where = parts.length ? `${parts.join(" AND ")} AND ` : "";
   return read(async (select, visible) => {
     const { results } = await env.DB.prepare(
       `${select} WHERE ${where}${visible} ORDER BY h.created_at DESC, h.id DESC LIMIT ?`,
@@ -174,6 +201,14 @@ async function requireTarget(env: Env, documentId: string) {
     const book = await env.DB.prepare("SELECT id FROM books WHERE id = ? AND deleted_at IS NULL")
       .bind(documentId.slice(BOOK_DOCUMENT_PREFIX.length)).first().catch(() => null);
     if (!book) throw new DocumentError("Book not found", 404);
+    return;
+  }
+  if (documentId.startsWith(SHELF_DOCUMENT_PREFIX)) {
+    const shelfId = shelfIdFromDocumentId(documentId);
+    if (!shelfId) throw new DocumentError("Book not found", 404);
+    const shelf = await env.DB.prepare("SELECT id FROM shelf_items WHERE id = ? AND type IN ('book', 'manga')")
+      .bind(shelfId).first().catch(() => null);
+    if (!shelf) throw new DocumentError("Book not found", 404);
     return;
   }
   const doc = await env.DB.prepare("SELECT id FROM documents WHERE id = ? AND deleted_at IS NULL").bind(documentId).first();
@@ -258,6 +293,13 @@ export async function updateHighlight(env: Env, id: string, input: Record<string
       const shelfBook = await env.DB.prepare(`SELECT s.id ${publicBook} WHERE b.id = ? AND b.deleted_at IS NULL`)
         .bind(current.document_id.slice(BOOK_DOCUMENT_PREFIX.length)).first();
       if (!shelfBook) throw new DocumentError("Link the book to a published shelf book first", 400);
+    }
+    if (input.published && current.document_id.startsWith(SHELF_DOCUMENT_PREFIX)) {
+      const shelfId = shelfIdFromDocumentId(current.document_id);
+      const shelfBook = shelfId
+        ? await env.DB.prepare("SELECT id FROM shelf_items WHERE id = ? AND type = 'book' AND published = 1").bind(shelfId).first()
+        : null;
+      if (!shelfBook) throw new DocumentError("Publish this book on your shelf first", 400);
     }
   }
   // Write only the supplied fields together. A failed edit must never publish a mark.

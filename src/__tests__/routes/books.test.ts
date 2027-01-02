@@ -6,6 +6,7 @@ import booksRoute, { byteRange } from "../../routes/books";
 import shelfRoute from "../../routes/shelf";
 import highlightsRoute from "../../routes/highlights";
 import documentsRoute from "../../routes/documents";
+import siteReadingRoute from "../../routes/site-reading";
 import { bodyEtag } from "../../middleware/body-etag";
 import { requireAuth } from "../../middleware/auth";
 import { isSitePath, isSiteRead } from "../../lib/site-reads";
@@ -621,7 +622,7 @@ describe("reading position and time", () => {
     db.prepare(
       `UPDATE shelf_items
        SET status = 'reading', progress_current = 142, progress_total = 499, progress_unit = 'page',
-           metadata_json = ?
+           reading_format = 'physical', metadata_json = ?
        WHERE id = ?`,
     ).run(JSON.stringify({ reading_format: "physical" }), book.shelf_item_id);
 
@@ -638,7 +639,7 @@ describe("reading position and time", () => {
     expect(untouchedShelf).toEqual({ progress_current: 142, progress_total: 499, progress_unit: "page" });
 
     // Switching back to file resumes auto-sync.
-    db.prepare("UPDATE shelf_items SET metadata_json = ? WHERE id = ?")
+    db.prepare("UPDATE shelf_items SET reading_format = 'file', metadata_json = ? WHERE id = ?")
       .run(JSON.stringify({ reading_format: "file" }), book.shelf_item_id);
     await send(`/v1/books/${book.id}/position`, "PUT", {
       locator: { href: "ch4.xhtml", locations: { progression: 0.4 } },
@@ -744,17 +745,189 @@ describe("book highlights in the one highlights list", () => {
     expect((await send("/v1/highlights", "POST", { document_id: "book:x", text: "x" })).status).toBe(404);
   });
 
-  it("lists highlights in index order with books joined (no sort of the table)", () => {
+  it("lists highlights in index order with books and shelf_items joined (no sort of the table)", () => {
     const { db } = testD1({ migrations: "all" });
     const rows = db.prepare(`EXPLAIN QUERY PLAN SELECT h.id FROM highlights h
       LEFT JOIN documents d ON d.id = h.document_id
       LEFT JOIN books b ON h.document_id LIKE 'book:%' AND b.id = substr(h.document_id, 6)
+      LEFT JOIN shelf_items s ON h.document_id LIKE 'shelf:%' AND s.id = CAST(substr(h.document_id, 7) AS INTEGER) AND h.document_id = 'shelf:' || s.id AND s.type IN ('book', 'manga')
       LEFT JOIN links l ON l.document_id = h.document_id
-      WHERE h.deleted_at IS NULL AND ((d.id IS NOT NULL AND d.deleted_at IS NULL) OR (b.id IS NOT NULL AND b.deleted_at IS NULL))
+      WHERE h.deleted_at IS NULL AND ((d.id IS NOT NULL AND d.deleted_at IS NULL) OR (b.id IS NOT NULL AND b.deleted_at IS NULL) OR s.id IS NOT NULL)
       ORDER BY h.created_at DESC, h.id DESC LIMIT 501`).all() as Array<{ detail: string }>;
     const plan = rows.map((r) => r.detail).join(" | ");
     expect(plan).toMatch(/highlights_created/);
     expect(plan).not.toMatch(/TEMP B-TREE FOR ORDER BY/);
+  });
+});
+
+describe("unified Books rebuild (0078)", () => {
+  it("serves GET /v1/books/library with strong ETag/304 and combined highlight counts", async () => {
+    const { send } = setup();
+    const book = await uploadBook(send, fileOf(10, 11), {
+      filename: "dune.epub",
+      sha: SHA("d"),
+      metadata: { title: "Dune", author: "Frank Herbert" },
+    });
+    expect(book.shelf_item_id).not.toBeNull();
+    expect((await send("/v1/highlights", "POST", { document_id: `book:${book.id}`, text: "Fear is the mind-killer." })).status).toBe(201);
+    expect((await send("/v1/highlights", "POST", { document_id: `shelf:${book.shelf_item_id}`, text: "A physical quote." })).status).toBe(201);
+
+    const first = await send("/v1/books/library");
+    expect(first.status).toBe(200);
+    const etag = first.headers.get("ETag");
+    expect(etag).toMatch(/^"[0-9a-f]{32}"$/);
+    const body = await first.json() as {
+      items: Array<{ id: number; reading_format: string | null; reading_kind: string }>;
+      books: Book[];
+      diary: unknown[];
+      highlight_counts: Record<string, number>;
+    };
+    expect(body.books).toHaveLength(1);
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0]).toMatchObject({ id: book.shelf_item_id, reading_format: "file", reading_kind: "book" });
+    expect(body.highlight_counts[String(book.shelf_item_id)]).toBe(2);
+
+    const cached = await send("/v1/books/library", "GET", undefined, { "If-None-Match": etag! });
+    expect(cached.status).toBe(304);
+  });
+
+  it("atomically syncs shelf status changes onto linked books on PATCH and POST /log", async () => {
+    const { send } = setup();
+    const book = await uploadBook(send, fileOf(10, 12), {
+      filename: "clean-code.pdf",
+      sha: SHA("e"),
+      metadata: { title: "Clean Code", author: "Robert Martin", page_count: 400 },
+    });
+    const shelfId = book.shelf_item_id!;
+
+    const logRes = await send(`/v1/shelf/${shelfId}/log`, "POST", {
+      kind: "finished",
+      logged_at: "2026-12-20",
+      rating: 4,
+    });
+    expect(logRes.status).toBe(201);
+    const logBody = await logRes.json() as { item: { status: string; completed_at: string }; books: Book[] };
+    expect(logBody.item.status).toBe("completed");
+    expect(logBody.item.completed_at).toBe("2026-12-20");
+    expect(logBody.books[0]).toMatchObject({ id: book.id, status: "finished", finished_at: "2026-12-20T00:00:00.000Z" });
+
+    const patchRes = await send(`/v1/shelf/${shelfId}`, "PATCH", {
+      status: "paused",
+      reading_format: "physical",
+      reading_kind: "document",
+    });
+    expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json() as {
+      item: { status: string; reading_format: string; reading_kind: string };
+      books: Book[];
+    };
+    expect(patchBody.item).toMatchObject({ status: "paused", reading_format: "physical", reading_kind: "document" });
+    expect(patchBody.books[0]).toMatchObject({ id: book.id, status: "unread", finished_at: null });
+  });
+
+  it("returns publish-preview without leaking private notes, stance, or private covers", async () => {
+    const { send } = setup();
+    const book = await uploadBook(send, fileOf(10, 13), {
+      filename: "meditations.epub",
+      sha: SHA("f"),
+      metadata: { title: "Meditations", author: "Marcus Aurelius" },
+    });
+    const shelfId = book.shelf_item_id!;
+    await send(`/v1/shelf/${shelfId}`, "PATCH", { note: "Super private journal thought", public_caption: "Worth rereading." });
+    await send("/v1/highlights", "POST", { document_id: `shelf:${shelfId}`, text: "Waste no more time.", note: "Private note", stance: "agree" });
+    await send("/v1/highlights", "POST", { document_id: `book:${book.id}`, text: "You have power over your mind." });
+
+    const preview = await (await send(`/v1/shelf/${shelfId}/publish-preview`)).json() as {
+      will_publish: { cover_url: string | null; public_caption: string | null };
+      stays_private: { has_note: boolean; file_count: number; private_highlights: number; published_highlights: number };
+      highlights: Array<Record<string, unknown>>;
+    };
+    expect(preview.will_publish).toMatchObject({ cover_url: null, public_caption: "Worth rereading." });
+    expect(preview.stays_private).toMatchObject({ has_note: true, file_count: 1, private_highlights: 2, published_highlights: 0 });
+    expect(preview.highlights).toHaveLength(2);
+    expect(preview.highlights[0]).not.toHaveProperty("note");
+    expect(preview.highlights[0]).not.toHaveProperty("stance");
+  });
+
+  it("merges duplicate shelf books atomically including files, diary, and shelf:<id> highlights", async () => {
+    const { send } = setup();
+    const book = await uploadBook(send, fileOf(10, 14), {
+      filename: "dup.pdf",
+      sha: SHA("1"),
+      metadata: { title: "Sapiens", author: "Yuval Harari" },
+    });
+    const sourceId = book.shelf_item_id!;
+    const targetRes = await (await send("/v1/shelf", "POST", {
+      type: "book",
+      title: "Sapiens: A Brief History",
+      status: "completed",
+      published: true,
+      note: "Target note",
+    })).json() as { id: number };
+    await send(`/v1/shelf/${sourceId}`, "PATCH", { note: "Source note", rating: 5, rating_scale: 5 });
+    await send(`/v1/shelf/${sourceId}/log`, "POST", { kind: "note", note: "Finished chapter 1" });
+    await send("/v1/highlights", "POST", { document_id: `shelf:${sourceId}`, text: "Imagined orders." });
+
+    const mergeRes = await send("/v1/books/merge", "POST", { source_id: sourceId, target_id: targetRes.id });
+    expect(mergeRes.status).toBe(200);
+    const merged = await mergeRes.json() as {
+      item: { id: number; author: string; rating: number; note: string; published: boolean };
+      books: Book[];
+    };
+    expect(merged.item).toMatchObject({ id: targetRes.id, author: "Yuval Harari", rating: 5, published: true });
+    expect(merged.item.note).toContain("Target note");
+    expect(merged.item.note).toContain("Source note");
+    expect(merged.books[0]?.shelf_item_id).toBe(targetRes.id);
+
+    expect((await send(`/v1/shelf/${sourceId}?include_unpublished=1`)).status).toBe(404);
+    const hl = await (await send(`/v1/highlights?shelf_item_id=${targetRes.id}`)).json() as { items: Array<{ document_id: string }> };
+    expect(hl.items.map((x) => x.document_id)).toEqual([`shelf:${targetRes.id}`]);
+  });
+
+  it("supports physical shelf:<id> highlights in /v1/highlights and /v1/site/book-highlights", async () => {
+    const { send, env } = setup();
+    const created = await (await send("/v1/shelf", "POST", {
+      type: "book",
+      title: "Physical Book",
+      author: "A. Writer",
+      published: false,
+      reading_format: "physical",
+    })).json() as { id: number };
+    const h = await (await send("/v1/highlights", "POST", {
+      document_id: `shelf:${created.id}`,
+      text: "A quote typed via Live Text.",
+    })).json() as { id: string; kind: string; title: string };
+    expect(h).toMatchObject({ kind: "book", title: "Physical Book" });
+
+    // Cannot publish a highlight while the shelf book is private.
+    expect((await send(`/v1/highlights/${h.id}`, "PATCH", { published: true })).status).toBe(400);
+
+    await send(`/v1/shelf/${created.id}`, "PATCH", { published: true });
+    expect((await send(`/v1/highlights/${h.id}`, "PATCH", { published: true })).status).toBe(200);
+
+    const siteApp = new Hono<{ Bindings: Env }>();
+    siteApp.route("/v1/site", siteReadingRoute);
+    const siteRes = await siteApp.request("/v1/site/book-highlights", {}, env);
+    expect(siteRes.status).toBe(200);
+    const siteBody = await siteRes.json() as { items: Array<{ shelf_item_id: number; text: string }> };
+    expect(siteBody.items).toEqual([
+      expect.objectContaining({ shelf_item_id: created.id, text: "A quote typed via Live Text." }),
+    ]);
+  });
+
+  it("strips reading_format and reading_kind from GET /v1/shelf for website callers", async () => {
+    const { send, env } = setup();
+    await send("/v1/shelf", "POST", { type: "book", title: "Public Book", published: true, reading_format: "physical", reading_kind: "book" });
+    const app = new Hono<{ Bindings: Env }>();
+    app.use("/v1/*", requireAuth);
+    app.route("/v1/shelf", shelfRoute);
+    const siteEnv = { ...env, SITE_TOKEN: "site" } as Env;
+    const res = await app.request("/v1/shelf?type=book", { headers: { Authorization: "Bearer site" } }, siteEnv);
+    expect(res.status).toBe(200);
+    const rows = await res.json() as Array<Record<string, unknown>>;
+    expect(rows[0]).not.toHaveProperty("reading_format");
+    expect(rows[0]).not.toHaveProperty("reading_kind");
+    expect(rows[0].note).toBeNull();
   });
 });
 

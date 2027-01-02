@@ -163,7 +163,7 @@ export const SHELF_STATUSES = [
 
 const shelfStatusSchema = z.enum(SHELF_STATUSES);
 
-function shelfKindForType(type: string) {
+export function shelfKindForType(type: string) {
   const normalized = type.toLowerCase();
   // Manga reads like a book: pages (or chapters), the same shelves.
   if (normalized === "book" || normalized === "manga") return "book";

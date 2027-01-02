@@ -131,6 +131,8 @@ export function normalizeShelfItem(row: JsonRecord): JsonRecord {
     ...rest,
     // Before 0065 the column isn't there; the reply always carries it.
     public_caption: rest.public_caption ?? null,
+    ...("reading_format" in rest ? { reading_format: rest.reading_format ?? null } : {}),
+    ...("reading_kind" in rest ? { reading_kind: rest.reading_kind ?? "book" } : {}),
     tags: parseStoredJson(tags_json),
     metadata: parseStoredJson(metadata_json),
     showcase: showcase == null ? false : Boolean(showcase),

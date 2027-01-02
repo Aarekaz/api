@@ -7,11 +7,13 @@ import { parseJson, mapJsonField } from "../utils/json";
 import { readBody, idParam, badId, notFound } from "../lib/site-http";
 import { later } from "../lib/http";
 import { fillBookCatalog } from "../services/book-catalog";
+import { type BookRow, READING_FORMATS, READING_KINDS, presentBook, syncShelfToBooksStatements } from "../services/books";
 import { normalizeShelfItem } from "../utils/normalizers";
 import {
   describedFields,
   shelfItemBaseSchema,
   shelfItemSchema,
+  shelfKindForType,
   shelfLogPatchObject,
   shelfLogSchema,
   statusMatchesShelfType,
@@ -51,6 +53,26 @@ import {
 
 const app = new Hono<{ Bindings: Env }>();
 
+// Request-only write schemas keep shelfItemBaseSchema (and thus GET /v1/shelf's
+// frozen website OpenAPI contract) completely untouched.
+const readingFormatSchema = z.enum(READING_FORMATS);
+const readingKindSchema = z.enum(READING_KINDS);
+
+const shelfCreateSchema = shelfItemBaseSchema
+  .extend({
+    reading_format: readingFormatSchema.nullable().optional(),
+    reading_kind: readingKindSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.status) return;
+    if (statusMatchesShelfType(data.type, data.status)) return;
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["status"],
+      message: `Invalid ${data.type} shelf status: ${data.status}`,
+    });
+  });
+
 // A PATCH may also clear a field with null (a rating, a date, a note).
 const clearable = shelfItemBaseSchema.shape;
 const shelfPatchObject = shelfItemBaseSchema
@@ -67,6 +89,9 @@ const shelfPatchObject = shelfItemBaseSchema
     progress_total: clearable.progress_total.unwrap().nullable(),
     progress_unit: clearable.progress_unit.unwrap().nullable(),
     status: clearable.status.unwrap().nullable(),
+    cover_override_url: clearable.cover_override_url.unwrap().nullable(),
+    reading_format: readingFormatSchema.nullable(),
+    reading_kind: readingKindSchema,
   })
   .partial();
 const shelfPatchSchema = shelfPatchObject.refine((data) => Object.keys(data).length > 0, {
@@ -277,6 +302,15 @@ openApiRegistry.registerPath({
 
 openApiRegistry.registerPath({
   method: "get",
+  path: "/v1/shelf/{id}/publish-preview",
+  tags: [TAG],
+  summary: "Single-query preview of what goes public and what stays private for a shelf book",
+  security: authSecurity,
+  responses: okResponses(genericObjectSchema),
+});
+
+openApiRegistry.registerPath({
+  method: "get",
   path: "/v1/shelf/{id}",
   tags: [TAG],
   summary: "Get shelf item",
@@ -402,11 +436,15 @@ app.get("/", async (c) => {
   const rows = await c.env.DB.prepare(sql)
     .bind(...filters.params, limit, offset)
     .all();
-  // The website's token never gets the owner's private note; public_caption is what it shows.
+  // The website's token never gets the owner's private note or internal reading_* columns.
   const site = isSiteCaller(c);
   const results = (rows.results ?? []).map((row) => {
     const item = normalizeShelfItem(row as JsonRecord);
-    return site ? { ...item, note: null } : item;
+    if (site) {
+      const { reading_format: _rf, reading_kind: _rk, ...publicItem } = item;
+      return { ...publicItem, note: null };
+    }
+    return item;
   });
   return c.json(results);
 });
@@ -499,6 +537,71 @@ app.post("/:id/enrich", async (c) => {
   });
 });
 
+app.get("/:id/publish-preview", async (c) => {
+  const id = idParam(c);
+  if (!id) return badId(c);
+
+  const row = await c.env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?")
+    .bind(id)
+    .first<JsonRecord>();
+  if (!row) return notFound(c, "Shelf item");
+
+  const shelfDocId = `shelf:${id}`;
+  const [booksRes, highlightsRes, diaryRes] = await c.env.DB.batch([
+    c.env.DB.prepare("SELECT id, title, format FROM books WHERE shelf_item_id = ? AND deleted_at IS NULL ORDER BY added_at DESC")
+      .bind(id),
+    c.env.DB.prepare(
+      `SELECT h.id, h.document_id, trim(h.text) AS text, COALESCE(h.published, 0) AS published, h.created_at
+       FROM highlights h
+       WHERE h.deleted_at IS NULL
+         AND COALESCE(h.kind, 'highlight') = 'highlight'
+         AND trim(h.text) <> ''
+         AND (
+           h.document_id = ?
+           OR h.document_id IN (SELECT 'book:' || b.id FROM books b WHERE b.shelf_item_id = ? AND b.deleted_at IS NULL)
+         )
+       ORDER BY h.created_at DESC, h.id DESC`,
+    ).bind(shelfDocId, id),
+    c.env.DB.prepare("SELECT COUNT(*) AS n FROM shelf_log WHERE item_id = ?").bind(id),
+  ]);
+
+  const files = (booksRes?.results ?? []) as Array<{ id: string; title: string; format: string }>;
+  const highlights = ((highlightsRes?.results ?? []) as Array<{
+    id: string; document_id: string; text: string; published: number; created_at: string;
+  }>).map((h) => ({
+    id: h.id,
+    document_id: h.document_id,
+    text: h.text,
+    published: h.published === 1,
+    created_at: h.created_at,
+  }));
+  const publishedHighlights = highlights.filter((h) => h.published).length;
+  const diaryEntries = Number((diaryRes?.results?.[0] as { n?: number } | undefined)?.n ?? 0);
+  const item = normalizeShelfItem(row);
+
+  return c.json({
+    item,
+    will_publish: {
+      title: row.title ?? null,
+      author: row.author ?? null,
+      status: row.status ?? null,
+      rating: row.rating ?? null,
+      rating_scale: row.rating_scale ?? null,
+      cover_url: row.cover_override_url ?? row.image_url ?? null,
+      public_caption: row.public_caption ?? null,
+    },
+    stays_private: {
+      has_note: typeof row.note === "string" && row.note.trim().length > 0,
+      file_count: files.length,
+      files,
+      private_highlights: highlights.length - publishedHighlights,
+      published_highlights: publishedHighlights,
+      diary_entries: diaryEntries,
+    },
+    highlights,
+  });
+});
+
 app.get("/:id", async (c) => {
   const id = idParam(c);
   if (!id) return badId(c);
@@ -521,24 +624,34 @@ app.get("/:id", async (c) => {
 });
 
 app.post("/", async (c) => {
-  const validation = await readBody(c, shelfItemSchema);
+  const validation = await readBody(c, shelfCreateSchema);
   if (!validation.ok) {
     return validation.response;
   }
 
   const createdAt = nowIso();
   const dateAdded = validation.data.date_added ?? createdAt;
-  // public_caption (0065) is written only when sent, so a body without it works before the migration.
+  // public_caption (0065) and reading_format/reading_kind (0078) are written only when sent,
+  // so older callers and pre-migration databases stay compatible.
   const caption = validation.data.public_caption !== undefined;
+  const hasReadingFormat = validation.data.reading_format !== undefined;
+  const hasReadingKind = validation.data.reading_kind !== undefined;
+  const extraCols: string[] = [];
+  const extraVals: (string | number | null)[] = [];
+  if (caption) { extraCols.push("public_caption"); extraVals.push(validation.data.public_caption || null); }
+  if (hasReadingFormat) { extraCols.push("reading_format"); extraVals.push(validation.data.reading_format ?? null); }
+  if (hasReadingKind) { extraCols.push("reading_kind"); extraVals.push(validation.data.reading_kind ?? "book"); }
+  const extraSqlCols = extraCols.length ? `, ${extraCols.join(", ")}` : "";
+  const extraSqlVals = extraCols.length ? `, ${extraCols.map(() => "?").join(", ")}` : "";
   const insert = await c.env.DB.prepare(
     `INSERT INTO shelf_items (
       type, title, quote, author, source, url, note, image_url, drawer, tags_json, date_added, published,
       status, rating, rating_scale, started_at, completed_at, last_watched_at, progress_current, progress_total,
       progress_unit, favorite_rank, showcase, metadata_json,
       shelf_group, display_order, cover_override_url, spine_image_url, goodreads_id, isbn, apple_books_id,
-      created_at, updated_at${caption ? ", public_caption" : ""}
+      created_at, updated_at${extraSqlCols}
     )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${caption ? ", ?" : ""})`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${extraSqlVals})`
   )
     .bind(
       validation.data.type,
@@ -557,7 +670,7 @@ app.post("/", async (c) => {
       ...shelfControlParams(validation.data),
       createdAt,
       createdAt,
-      ...(caption ? [validation.data.public_caption || null] : [])
+      ...extraVals
     )
     .run();
 
@@ -626,26 +739,22 @@ app.patch("/:id", async (c) => {
     return validation.response;
   }
 
-  if (
-    Object.prototype.hasOwnProperty.call(validation.data, "status") ||
-    Object.prototype.hasOwnProperty.call(validation.data, "type")
-  ) {
-    const existing = await c.env.DB.prepare("SELECT type, status FROM shelf_items WHERE id = ?")
-      .bind(id)
-      .first<JsonRecord>();
+  const existing = await c.env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?")
+    .bind(id)
+    .first<JsonRecord>();
+  if (!existing) {
+    return notFound(c, "Shelf item");
+  }
 
-    if (!existing) {
-      return notFound(c, "Shelf item");
-    }
+  const hasStatus = Object.prototype.hasOwnProperty.call(validation.data, "status");
+  const hasType = Object.prototype.hasOwnProperty.call(validation.data, "type");
+  const nextType = validation.data.type ?? String(existing.type ?? "");
+  const nextStatus = hasStatus
+    ? (validation.data.status ?? null)
+    : (typeof existing.status === "string" ? existing.status : null);
 
-    const nextType = validation.data.type ?? String(existing.type ?? "");
-    const nextStatus =
-      validation.data.status ??
-      (typeof existing.status === "string" ? existing.status : undefined);
-
-    if (nextStatus && !statusMatchesShelfType(nextType, nextStatus)) {
-      return c.json({ error: `Invalid ${nextType} shelf status: ${nextStatus}` }, 400);
-    }
+  if ((hasStatus || hasType) && nextStatus && !statusMatchesShelfType(nextType, nextStatus)) {
+    return c.json({ error: `Invalid ${nextType} shelf status: ${nextStatus}` }, 400);
   }
 
   const { sets: updates, params } = patchAssignments(validation.data, {
@@ -681,6 +790,8 @@ app.patch("/:id", async (c) => {
     goodreads_id: true,
     isbn: true,
     apple_books_id: true,
+    reading_format: true,
+    reading_kind: true,
   });
 
   const updatedAt = nowIso();
@@ -690,14 +801,41 @@ app.patch("/:id", async (c) => {
   const sql = `UPDATE shelf_items SET ${updates.join(", ")} WHERE id = ?`;
   params.push(id);
 
-  const result = await c.env.DB.prepare(sql).bind(...params).run();
+  const isBook = shelfKindForType(nextType) === "book";
+  const hasCompletedAt = Object.prototype.hasOwnProperty.call(validation.data, "completed_at");
+  const hasStartedAt = Object.prototype.hasOwnProperty.call(validation.data, "started_at");
+  const shouldSyncBooks = isBook && (hasStatus || hasCompletedAt || hasStartedAt);
+  const syncStmts = shouldSyncBooks
+    ? syncShelfToBooksStatements(
+        c.env.DB,
+        id,
+        hasStatus ? (validation.data.status ?? null) : (typeof existing.status === "string" ? existing.status : undefined),
+        {
+          startedAt: hasStartedAt ? validation.data.started_at : (typeof existing.started_at === "string" ? existing.started_at : null),
+          completedAt: hasCompletedAt ? validation.data.completed_at : (typeof existing.completed_at === "string" ? existing.completed_at : null),
+          explicitCompletedAt: hasCompletedAt && validation.data.completed_at != null,
+        },
+        updatedAt,
+      )
+    : [];
 
-  if (result.meta.changes === 0) {
-    return notFound(c, "Shelf item");
-  }
+  await c.env.DB.batch([c.env.DB.prepare(sql).bind(...params), ...syncStmts]);
+
+  const fetchStmts = [
+    c.env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?").bind(id),
+    ...(isBook ? [c.env.DB.prepare("SELECT * FROM books WHERE shelf_item_id = ? AND deleted_at IS NULL").bind(id)] : []),
+  ];
+  const fetched = await c.env.DB.batch(fetchStmts);
+  const row = (fetched[0]?.results?.[0] ?? null) as JsonRecord | null;
+  const linkedBooks = isBook ? ((fetched[1]?.results ?? []) as BookRow[]) : [];
 
   lookupBook(c, id, validation.data);
-  return c.json({ ok: true, updated_at: updatedAt });
+  return c.json({
+    ok: true,
+    updated_at: updatedAt,
+    item: row ? normalizeShelfItem(row) : null,
+    books: linkedBooks.map((book) => presentBook(c.env, book)),
+  });
 });
 
 app.delete("/:id", async (c) => {

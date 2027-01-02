@@ -39,7 +39,7 @@ const StanceField = z.enum(["agree", "disagree", "question", "evidence"]).nullis
 
 const CreateHighlight = z.object({
   document_id: z.string().trim().min(1).max(64).openapi({
-    description: "The document it is in: a saved link's id, or any note's; for a book, book:<book id>",
+    description: "The document it is in: a saved link's id, or any note's; for a book file, book:<book id>; for a shelf book (including physical books), shelf:<shelf item id>",
   }),
   text: z.string().max(5_000).optional().openapi({
     description: "The passage exactly as it reads in the article or book (a bookmark may leave it out)",
@@ -107,6 +107,9 @@ openApiRegistry.registerPath({
   request: {
     query: z.object({
       document_id: z.string().optional(),
+      shelf_item_id: z.coerce.number().int().positive().optional().openapi({
+        description: "Filter highlights for a shelf book, combining shelf:<id> and any linked book:<file_id> quotes",
+      }),
       limit: z.coerce.number().int().min(1).max(2000).optional().openapi({ description: "Default 500" }),
       cursor: cursorQuery,
     }),
@@ -151,7 +154,21 @@ openApiRegistry.registerPath({
 
 app.get("/", async (c) => {
   const limit = limitFrom(c, 500, 2000);
-  const rows = await listHighlights(c.env, c.req.query("document_id") || undefined, limit, cursorFrom(c, 2) as [string, string] | null);
+  const rawShelfId = c.req.query("shelf_item_id");
+  let shelfItemId: number | null = null;
+  if (rawShelfId !== undefined && rawShelfId !== "") {
+    if (!/^[1-9]\d*$/.test(rawShelfId)) {
+      return failWithStatus(c, 400, "Invalid shelf_item_id");
+    }
+    shelfItemId = Number(rawShelfId);
+  }
+  const rows = await listHighlights(
+    c.env,
+    c.req.query("document_id") || undefined,
+    limit,
+    cursorFrom(c, 2) as [string, string] | null,
+    shelfItemId,
+  );
   const { items, next_cursor } = page(rows, limit, (row) => [row.created_at, row.id]);
   return list(c, items.map(presentHighlight), next_cursor);
 });

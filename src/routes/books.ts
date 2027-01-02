@@ -1,7 +1,10 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import type { Env } from "../types/env";
-import { HttpError, appErrors, body, cursorFrom, fail, later, limitFrom, list, objectBody, ok, page, parse } from "../lib/http";
+import { HttpError, appErrors, body, cursorFrom, fail, later, limitFrom, list, notModified, objectBody, ok, page, parse } from "../lib/http";
+import { normalizeShelfItem } from "../utils/normalizers";
+import { normalizeLogRow } from "./shelf-diary";
+import type { JsonRecord } from "../types/common";
 import { receivePhoto } from "../lib/private-photos";
 import { fillBookCatalog } from "../services/book-catalog";
 import {
@@ -225,6 +228,35 @@ openApiRegistry.registerPath({
   }) },
   responses: structuredOkResponses(z.object(pageFields(bookSchema))),
 });
+const MergeBooks = z.object({
+  source_id: z.number().int().positive(),
+  target_id: z.number().int().positive(),
+}).refine((m) => m.source_id !== m.target_id, { message: "source_id and target_id must differ" });
+
+openApiRegistry.registerPath({
+  method: "get", path: "/v1/books/library", tags: [TAG], summary: "Unified Books snapshot (items, files, diary, highlight counts)", security: authSecurity,
+  description: "Single D1 batch with a strong SHA-256 ETag; send If-None-Match for a 304.",
+  responses: {
+    ...structuredOkResponses(z.object({
+      items: z.array(z.object({}).passthrough()),
+      books: z.array(bookSchema),
+      diary: z.array(z.object({}).passthrough()),
+      highlight_counts: z.record(z.number().int()),
+    })),
+    304: { description: "Not modified (If-None-Match)" },
+  },
+});
+openApiRegistry.registerPath({
+  method: "post", path: "/v1/books/merge", tags: [TAG], summary: "Merge a duplicate shelf book into a canonical target", security: authSecurity,
+  description: "Atomically repoints book files, diary entries, and shelf:<id> highlights from source_id into target_id, fills missing metadata fields, and deletes source_id.",
+  request: { body: openApiJsonRequestBody(MergeBooks) },
+  responses: structuredOkResponses(z.object({
+    ok: z.boolean(),
+    merged_from: z.number().int(),
+    item: z.object({}).passthrough(),
+    books: z.array(bookSchema),
+  })),
+});
 openApiRegistry.registerPath({
   method: "get", path: "/v1/books/stats", tags: [TAG], summary: "Reading time by day, books finished and streaks", security: authSecurity,
   description: "A sitting counts on the local day it started (tz, IANA; default UTC).",
@@ -347,6 +379,151 @@ app.get("/", async (c) => {
   });
   const { items, next_cursor } = page(rows, limit, (row) => [row.added_at, row.id]);
   return list(c, items.map((row) => presentBook(c.env, row)), next_cursor);
+});
+
+app.get("/library", async (c) => {
+  const [itemsRes, booksRes, diaryRes, countsRes] = await c.env.DB.batch([
+    c.env.DB.prepare("SELECT * FROM shelf_items WHERE type IN ('book', 'manga') ORDER BY date_added DESC, id DESC"),
+    c.env.DB.prepare("SELECT * FROM books WHERE deleted_at IS NULL ORDER BY added_at DESC, id DESC"),
+    c.env.DB.prepare(
+      `SELECT l.*, s.type AS type, s.title AS title, s.author AS author, s.image_url AS image_url,
+         s.cover_override_url AS cover_override_url, s.status AS item_status, s.published AS published
+       FROM shelf_log l
+       JOIN shelf_items s ON s.id = l.item_id
+       WHERE s.type IN ('book', 'manga')
+       ORDER BY l.logged_at DESC, l.id DESC
+       LIMIT 200`,
+    ),
+    c.env.DB.prepare(
+      `SELECT shelf_item_id, COUNT(*) AS n
+       FROM (
+         SELECT CASE
+           WHEN h.document_id LIKE 'shelf:%' THEN CAST(substr(h.document_id, 7) AS INTEGER)
+           ELSE b.shelf_item_id
+         END AS shelf_item_id
+         FROM highlights h
+         LEFT JOIN books b ON h.document_id LIKE 'book:%' AND b.id = substr(h.document_id, 6) AND b.deleted_at IS NULL
+         WHERE h.deleted_at IS NULL
+           AND COALESCE(h.kind, 'highlight') IN ('highlight', 'note')
+           AND (
+             (h.document_id LIKE 'shelf:%' AND CAST(substr(h.document_id, 7) AS INTEGER) > 0 AND h.document_id = 'shelf:' || CAST(substr(h.document_id, 7) AS INTEGER))
+             OR (b.id IS NOT NULL AND b.shelf_item_id IS NOT NULL)
+           )
+       )
+       WHERE shelf_item_id IS NOT NULL AND shelf_item_id > 0
+       GROUP BY shelf_item_id`,
+    ),
+  ]);
+
+  const items = ((itemsRes?.results ?? []) as JsonRecord[]).map(normalizeShelfItem);
+  const books = ((booksRes?.results ?? []) as BookRow[]).map((row) => presentBook(c.env, row));
+  const diary = ((diaryRes?.results ?? []) as JsonRecord[]).map(normalizeLogRow);
+  const highlight_counts: Record<string, number> = {};
+  for (const row of (countsRes?.results ?? []) as Array<{ shelf_item_id: number; n: number }>) {
+    highlight_counts[String(row.shelf_item_id)] = Number(row.n);
+  }
+
+  const payload = JSON.stringify({ items, books, diary, highlight_counts });
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload)));
+  const etag = `"${Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("")}"`;
+  const cached = notModified(c, etag);
+  if (cached) return cached;
+  return new Response(payload, {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", ETag: etag, "Cache-Control": "private, no-cache" },
+  });
+});
+
+app.post("/merge", async (c) => {
+  const input = await body(c, MergeBooks);
+  const { results } = await c.env.DB.prepare(
+    "SELECT * FROM shelf_items WHERE id IN (?, ?) AND type IN ('book', 'manga')",
+  ).bind(input.source_id, input.target_id).all<JsonRecord>();
+  const source = results.find((r) => Number(r.id) === input.source_id);
+  const target = results.find((r) => Number(r.id) === input.target_id);
+  if (!source || !target) return fail(c, 404, "Shelf book not found");
+
+  const statusRank = (s: unknown) => {
+    switch (s) {
+      case "completed": return 4;
+      case "reading": return 3;
+      case "paused": return 2;
+      case "dnf": return 2;
+      case "want_to_read": return 1;
+      default: return 0;
+    }
+  };
+  const nextStatus = statusRank(source.status) > statusRank(target.status) ? source.status : target.status;
+  const pickText = (a: unknown, b: unknown) =>
+    typeof a === "string" && a.trim() ? a : (typeof b === "string" && b.trim() ? b : null);
+  const targetNote = typeof target.note === "string" ? target.note.trim() : "";
+  const sourceNote = typeof source.note === "string" ? source.note.trim() : "";
+  const mergedNote = targetNote && sourceNote && targetNote !== sourceNote
+    ? `${targetNote}\n\n${sourceNote}`
+    : (targetNote || sourceNote || null);
+  const startedCandidates = [target.started_at, source.started_at].filter((v): v is string => typeof v === "string" && v.length > 0).sort();
+  const nextStarted = startedCandidates[0] ?? null;
+  const updatedAt = new Date().toISOString();
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE shelf_items SET
+         author = ?, image_url = ?, cover_override_url = ?, isbn = ?, goodreads_id = ?, apple_books_id = ?,
+         progress_total = COALESCE(progress_total, ?),
+         progress_unit = COALESCE(progress_unit, ?),
+         rating = COALESCE(rating, ?),
+         rating_scale = COALESCE(rating_scale, ?),
+         note = ?,
+         public_caption = ?,
+         started_at = ?,
+         completed_at = COALESCE(completed_at, ?),
+         published = ?,
+         status = ?,
+         reading_format = COALESCE(reading_format, ?),
+         updated_at = ?
+       WHERE id = ?`,
+    ).bind(
+      pickText(target.author, source.author),
+      pickText(target.image_url, source.image_url),
+      pickText(target.cover_override_url, source.cover_override_url),
+      pickText(target.isbn, source.isbn),
+      pickText(target.goodreads_id, source.goodreads_id),
+      pickText(target.apple_books_id, source.apple_books_id),
+      source.progress_total ?? null,
+      source.progress_unit ?? null,
+      source.rating ?? null,
+      source.rating_scale ?? null,
+      mergedNote,
+      pickText(target.public_caption, source.public_caption),
+      nextStarted,
+      source.completed_at ?? null,
+      Number(target.published) === 1 || Number(source.published) === 1 ? 1 : 0,
+      nextStatus ?? null,
+      source.reading_format ?? null,
+      updatedAt,
+      input.target_id,
+    ),
+    c.env.DB.prepare("UPDATE books SET shelf_item_id = ?, updated_at = ? WHERE shelf_item_id = ?")
+      .bind(input.target_id, updatedAt, input.source_id),
+    c.env.DB.prepare("UPDATE shelf_log SET item_id = ? WHERE item_id = ?")
+      .bind(input.target_id, input.source_id),
+    c.env.DB.prepare("UPDATE highlights SET document_id = ?, updated_at = ? WHERE document_id = ?")
+      .bind(`shelf:${input.target_id}`, updatedAt, `shelf:${input.source_id}`),
+    c.env.DB.prepare("DELETE FROM shelf_items WHERE id = ?").bind(input.source_id),
+  ]);
+
+  const [itemRes, booksRes] = await c.env.DB.batch([
+    c.env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?").bind(input.target_id),
+    c.env.DB.prepare("SELECT * FROM books WHERE shelf_item_id = ? AND deleted_at IS NULL").bind(input.target_id),
+  ]);
+  const itemRow = (itemRes?.results?.[0] ?? null) as JsonRecord | null;
+  const linkedBooks = (booksRes?.results ?? []) as BookRow[];
+  return ok(c, {
+    ok: true,
+    merged_from: input.source_id,
+    item: itemRow ? normalizeShelfItem(itemRow) : null,
+    books: linkedBooks.map((book) => presentBook(c.env, book)),
+  });
 });
 
 app.get("/stats", async (c) => {
@@ -611,10 +788,10 @@ app.put("/:id/position", async (c) => {
   ).bind(JSON.stringify(input.locator), input.progress, input.at, input.device || null, new Date().toISOString(), book.id).run();
   const applied = (result.meta?.changes ?? 0) === 1;
   const updated = await getBook(c.env, book.id);
-  if (applied) {
-    await syncBookPositionToShelf(c.env, updated, input.locator, input.progress, input.at).catch(() => undefined);
-  }
-  return ok(c, { ...presentBook(c.env, updated), applied });
+  const shelf_item = applied
+    ? await syncBookPositionToShelf(c.env, updated, input.locator, input.progress, input.at).catch(() => null)
+    : null;
+  return ok(c, { ...presentBook(c.env, updated), applied, shelf_item });
 });
 
 app.post("/:id/shelf", async (c) => {

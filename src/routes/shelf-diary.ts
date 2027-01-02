@@ -17,6 +17,7 @@ import {
 } from "../schemas/content";
 import { parseListQuery, parseId } from "../utils/query";
 import { compactRecord, isJsonRecord, parseStoredRecord } from "../services/shelf-enrich";
+import { type BookRow, presentBook, syncShelfToBooksStatements } from "../services/books";
 
 // The shelf's diary: what you started, finished, rated or noted, and when.
 // Mounted by routes/shelf.ts before its /:id routes (so /diary and /log/:logId
@@ -220,7 +221,8 @@ app.post("/:id/log", async (c) => {
     set("metadata_json", mapJsonField(metadata));
   }
 
-  const isScreen = shelfKind(type) !== "book";
+  const isBook = shelfKind(type) === "book";
+  const isScreen = !isBook;
   if ((data.kind === "started" || data.kind === "progress" || data.kind === "finished") && !existing.started_at) {
     set("started_at", loggedAt);
   }
@@ -252,9 +254,28 @@ app.post("/:id/log", async (c) => {
     updatedAt
   );
   const update = c.env.DB.prepare(`UPDATE shelf_items SET ${updates.join(", ")} WHERE id = ?`).bind(...params);
-  const [logResult] = (await c.env.DB.batch([insert, update])) as { meta: { last_row_id?: number } }[];
+  const syncStmts = isBook && status !== null
+    ? syncShelfToBooksStatements(
+        c.env.DB,
+        id,
+        status,
+        {
+          startedAt: existing.started_at ? String(existing.started_at) : loggedAt,
+          completedAt: data.kind === "finished" ? loggedAt : undefined,
+          explicitCompletedAt: data.kind === "finished",
+        },
+        updatedAt,
+      )
+    : [];
+  const [logResult] = (await c.env.DB.batch([insert, update, ...syncStmts])) as { meta: { last_row_id?: number } }[];
 
-  const row = await c.env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?").bind(id).first<JsonRecord>();
+  const fetchStmts = [
+    c.env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?").bind(id),
+    ...(isBook ? [c.env.DB.prepare("SELECT * FROM books WHERE shelf_item_id = ? AND deleted_at IS NULL").bind(id)] : []),
+  ];
+  const fetched = await c.env.DB.batch(fetchStmts);
+  const row = (fetched[0]?.results?.[0] ?? null) as JsonRecord | null;
+  const linkedBooks = isBook ? ((fetched[1]?.results ?? []) as BookRow[]) : [];
   return c.json(
     {
       ok: true,
@@ -262,6 +283,7 @@ app.post("/:id/log", async (c) => {
       logged_at: loggedAt,
       status: status ?? null,
       item: row ? normalizeShelfItem(row) : null,
+      books: linkedBooks.map((book) => presentBook(c.env, book)),
     },
     201
   );

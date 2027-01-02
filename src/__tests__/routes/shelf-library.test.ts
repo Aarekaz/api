@@ -17,6 +17,13 @@ function d1(): D1Database {
   db.exec(readFileSync("migrations/0015_add_shelf_state_fields.sql", "utf8"));
   db.exec(readFileSync("migrations/0017_add_shelf_control_fields.sql", "utf8"));
   db.exec(readFileSync("migrations/0033_shelf_log.sql", "utf8"));
+  db.exec(`CREATE TABLE IF NOT EXISTS books (id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT, format TEXT NOT NULL,
+    file_key TEXT NOT NULL, file_size INTEGER NOT NULL, sha256 TEXT NOT NULL UNIQUE, cover_key TEXT, language TEXT,
+    publisher TEXT, published TEXT, description TEXT, page_count INTEGER, shelf_item_id INTEGER, collections_json TEXT,
+    status TEXT NOT NULL DEFAULT 'unread', progress REAL NOT NULL DEFAULT 0, locator TEXT, position_at TEXT,
+    position_device TEXT, started_at TEXT, finished_at TEXT, last_opened_at TEXT, added_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL, deleted_at TEXT);`);
+  db.exec(readFileSync("migrations/0078_books_unification.sql", "utf8"));
   return DB;
 }
 
@@ -68,7 +75,7 @@ describe("shelf: what the website sees stays the same", () => {
     expect(titles(shows)).toEqual(["Severance"]);
   });
 
-  it("keeps the item shape: no new fields on shelf items but public_caption (0065, the site's caption)", async () => {
+  it("keeps the item shape with public_caption (0065) and reading_format/reading_kind (0078)", async () => {
     const { call, send } = setup();
     await seed(send);
     const [book] = (await (await call("/v1/shelf?type=book")).json()) as Item[];
@@ -76,6 +83,7 @@ describe("shelf: what the website sees stays the same", () => {
       "apple_books_id", "author", "completed_at", "cover_override_url", "created_at", "date_added", "display_order",
       "drawer", "favorite_rank", "goodreads_id", "id", "image_url", "isbn", "last_watched_at", "metadata", "note",
       "progress_current", "progress_total", "progress_unit", "public_caption", "published", "quote", "rating", "rating_scale",
+      "reading_format", "reading_kind",
       "shelf_group", "showcase", "source", "spine_image_url", "started_at", "status", "tags", "title", "type",
       "updated_at", "url",
     ]);

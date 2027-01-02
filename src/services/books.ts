@@ -12,6 +12,98 @@ export const BOOK_FORMATS = { epub: "application/epub+zip", pdf: "application/pd
 export type BookFormat = keyof typeof BOOK_FORMATS;
 export const BOOK_STATUSES = ["unread", "reading", "finished"] as const;
 export type BookStatus = typeof BOOK_STATUSES[number];
+export const READING_FORMATS = ["physical", "file"] as const;
+export type ReadingFormat = typeof READING_FORMATS[number];
+export const READING_KINDS = ["book", "document"] as const;
+export type ReadingKind = typeof READING_KINDS[number];
+
+const beforeBooksUnification = (error: unknown) =>
+  error instanceof Error && /no such column: (reading_format|reading_kind)/i.test(error.message);
+
+/** Normalizes a date or ISO timestamp string to full ISO-8601 UTC format. */
+export function toIsoInstant(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+}
+
+const JUNK_OR_DOC_TITLE_PATTERNS = [
+  /^(contents?|content list|table of contents|index|cover|layer\s+\d+|acknowledg(e)?ments?)$/i,
+  /^\d+\s+index$/i,
+  /^_[a-z0-9]{6,}$/i,
+  /\b(whitepaper|compact guide|practical guide|data management 101|big book of|big archive|dmv\d*)\b/i,
+  /\bpaper$/i,
+  /\bebook$/i,
+];
+
+/** Classifies obvious loose guides, papers, manuals, or junk metadata titles as 'document'. */
+export function inferReadingKind(title: string): ReadingKind {
+  const trimmed = title.trim();
+  if (!trimmed) return "document";
+  return JUNK_OR_DOC_TITLE_PATTERNS.some((re) => re.test(trimmed)) ? "document" : "book";
+}
+
+/**
+ * Produces atomic D1 UPDATE statements keeping linked `books` rows in sync with
+ * their canonical `shelf_items` row status and reading dates.
+ */
+export function syncShelfToBooksStatements(
+  db: D1Database,
+  shelfId: number,
+  status: string | null | undefined,
+  dates: { startedAt?: string | null; completedAt?: string | null; explicitCompletedAt?: boolean },
+  updatedAt: string,
+): D1PreparedStatement[] {
+  if (status === undefined) return [];
+  const startedIso = toIsoInstant(dates.startedAt) ?? updatedAt;
+  if (status === "completed") {
+    if (dates.explicitCompletedAt) {
+      const completedIso = toIsoInstant(dates.completedAt) ?? updatedAt;
+      return [
+        db.prepare(
+          `UPDATE books
+           SET status = 'finished',
+               finished_at = ?,
+               started_at = COALESCE(started_at, ?),
+               updated_at = ?
+           WHERE shelf_item_id = ? AND deleted_at IS NULL`,
+        ).bind(completedIso, startedIso, updatedAt, shelfId),
+      ];
+    }
+    const completedIso = toIsoInstant(dates.completedAt);
+    return [
+      db.prepare(
+        `UPDATE books
+         SET status = 'finished',
+             finished_at = COALESCE(?, finished_at, ?),
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+         WHERE shelf_item_id = ? AND deleted_at IS NULL`,
+      ).bind(completedIso, updatedAt, startedIso, updatedAt, shelfId),
+    ];
+  }
+  if (status === "reading") {
+    return [
+      db.prepare(
+        `UPDATE books
+         SET status = 'reading',
+             started_at = COALESCE(started_at, ?),
+             finished_at = NULL,
+             updated_at = ?
+         WHERE shelf_item_id = ? AND deleted_at IS NULL`,
+      ).bind(startedIso, updatedAt, shelfId),
+    ];
+  }
+  return [
+    db.prepare(
+      `UPDATE books
+       SET status = 'unread',
+           finished_at = NULL,
+           updated_at = ?
+       WHERE shelf_item_id = ? AND deleted_at IS NULL`,
+    ).bind(updatedAt, shelfId),
+  ];
+}
 
 /** The largest book file: 1 GB. */
 export const MAX_BOOK = 1024 * 1024 * 1024;
@@ -212,19 +304,21 @@ export async function insertBook(env: Env, upload: UploadRow, size: number, meta
   let shelfCreated = false;
   if (shelfItemId === null) {
     const totalPages = meta.page_count && meta.page_count > 0 ? meta.page_count : null;
+    const readingKind = inferReadingKind(title);
     try {
       const insertShelf = await env.DB.prepare(
         `INSERT INTO shelf_items (
            type, title, author, image_url, tags_json, date_added, published,
            status, progress_current, progress_total, progress_unit,
-           showcase, metadata_json, created_at, updated_at
-         ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, 'library', NULL, ?, ?, 0, ?, ?, ?)`,
+           showcase, reading_format, reading_kind, metadata_json, created_at, updated_at
+         ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, 'library', NULL, ?, ?, 0, 'file', ?, ?, ?, ?)`,
       ).bind(
         title,
         author,
         stamp,
         totalPages,
         totalPages !== null ? "page" : null,
+        readingKind,
         JSON.stringify({ reading_format: "file" }),
         stamp,
         stamp,
@@ -234,8 +328,36 @@ export async function insertBook(env: Env, upload: UploadRow, size: number, meta
         shelfItemId = insertedId;
         shelfCreated = true;
       }
-    } catch {
-      shelfItemId = null;
+    } catch (error) {
+      if (beforeBooksUnification(error)) {
+        try {
+          const fallbackShelf = await env.DB.prepare(
+            `INSERT INTO shelf_items (
+               type, title, author, image_url, tags_json, date_added, published,
+               status, progress_current, progress_total, progress_unit,
+               showcase, metadata_json, created_at, updated_at
+             ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, 'library', NULL, ?, ?, 0, ?, ?, ?)`,
+          ).bind(
+            title,
+            author,
+            stamp,
+            totalPages,
+            totalPages !== null ? "page" : null,
+            JSON.stringify({ reading_format: "file" }),
+            stamp,
+            stamp,
+          ).run();
+          const insertedId = Number((fallbackShelf as { meta?: { last_row_id?: number } }).meta?.last_row_id);
+          if (Number.isInteger(insertedId) && insertedId > 0) {
+            shelfItemId = insertedId;
+            shelfCreated = true;
+          }
+        } catch {
+          shelfItemId = null;
+        }
+      } else {
+        shelfItemId = null;
+      }
     }
   }
   await env.DB.batch([
@@ -358,6 +480,7 @@ export function bookShelfProgress(
 /**
  * Syncs a newly accepted book reading position onto its linked shelf_items row
  * without ever flipping `published` or regressing a `completed` book.
+ * Returns the updated normalized shelf item when changed, or null.
  */
 export async function syncBookPositionToShelf(
   env: Env,
@@ -366,20 +489,32 @@ export async function syncBookPositionToShelf(
   progress: number,
   at: string,
   now = new Date(),
-): Promise<void> {
-  if (book.shelf_item_id == null) return;
+): Promise<Record<string, unknown> | null> {
+  if (book.shelf_item_id == null) return null;
   const derived = bookShelfProgress(book, locator, progress);
-  if (progress <= 0 && derived.progress_current == null) return;
+  if (progress <= 0 && derived.progress_current == null) return null;
 
-  const shelf = await env.DB.prepare(
-    "SELECT id, type, status, started_at, progress_total, metadata_json FROM shelf_items WHERE id = ? AND type = 'book'",
-  ).bind(book.shelf_item_id).first<{
-    id: number; type: string; status: string | null; started_at: string | null; progress_total: number | null; metadata_json: string | null;
-  }>();
-  if (!shelf || shelf.status === "completed") return;
+  type ShelfPosRow = {
+    id: number; type: string; status: string | null; started_at: string | null;
+    progress_total: number | null; metadata_json: string | null; reading_format?: string | null;
+  };
+  let shelf: ShelfPosRow | null;
+  try {
+    shelf = await env.DB.prepare(
+      "SELECT id, type, status, started_at, progress_total, metadata_json, reading_format FROM shelf_items WHERE id = ? AND type = 'book'",
+    ).bind(book.shelf_item_id).first<ShelfPosRow>();
+  } catch (error) {
+    if (!beforeBooksUnification(error)) throw error;
+    shelf = await env.DB.prepare(
+      "SELECT id, type, status, started_at, progress_total, metadata_json FROM shelf_items WHERE id = ? AND type = 'book'",
+    ).bind(book.shelf_item_id).first<ShelfPosRow>();
+  }
+  if (!shelf || shelf.status === "completed") return null;
   const meta = parseJsonText(shelf.metadata_json);
-  if (meta && typeof meta === "object" && (meta as { reading_format?: unknown }).reading_format === "physical") {
-    return;
+  const readingFormat = shelf.reading_format
+    ?? (meta && typeof meta === "object" ? (meta as { reading_format?: unknown }).reading_format : null);
+  if (readingFormat === "physical") {
+    return null;
   }
 
   const stamp = now.toISOString();
@@ -410,6 +545,9 @@ export async function syncBookPositionToShelf(
       ).bind(shelf.id, at, derived.progress_current, nextTotal, derived.progress_unit, stamp).run();
     }
   }
+
+  const updated = await env.DB.prepare("SELECT * FROM shelf_items WHERE id = ?").bind(shelf.id).first<Record<string, unknown>>();
+  return updated ? normalizeShelfItem(updated) : null;
 }
 
 /**
@@ -419,7 +557,7 @@ export async function syncBookPositionToShelf(
 export async function ensureShelfForBook(
   env: Env,
   book: BookRow,
-  options: { status?: string; readingFormat?: "physical" | "file" } = {},
+  options: { status?: string; readingFormat?: ReadingFormat; readingKind?: ReadingKind } = {},
   now = new Date(),
 ): Promise<{ book: BookRow; shelf_item: Record<string, unknown>; created: boolean }> {
   if (book.shelf_item_id != null) {
@@ -440,28 +578,57 @@ export async function ensureShelfForBook(
   const derived = bookShelfProgress(book, parseJsonText(book.locator), book.progress);
   const startedAt = book.started_at ?? (status === "reading" ? (book.position_at ?? book.last_opened_at ?? stamp) : null);
   const completedAt = status === "completed" ? (book.finished_at ?? stamp) : null;
-  const metadataJson = JSON.stringify({ reading_format: options.readingFormat ?? "file" });
+  const readingFormat = options.readingFormat ?? "file";
+  const readingKind = options.readingKind ?? inferReadingKind(book.title);
+  const metadataJson = JSON.stringify({ reading_format: readingFormat });
 
-  const insert = await env.DB.prepare(
-    `INSERT INTO shelf_items (
-       type, title, author, image_url, tags_json, date_added, published,
-       status, started_at, completed_at, progress_current, progress_total, progress_unit,
-       showcase, metadata_json, created_at, updated_at
-     ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-  ).bind(
-    book.title,
-    book.author,
-    stamp,
-    status,
-    startedAt,
-    completedAt,
-    derived.progress_current,
-    derived.progress_total,
-    derived.progress_unit,
-    metadataJson,
-    stamp,
-    stamp,
-  ).run();
+  let insert: D1Result;
+  try {
+    insert = await env.DB.prepare(
+      `INSERT INTO shelf_items (
+         type, title, author, image_url, tags_json, date_added, published,
+         status, started_at, completed_at, progress_current, progress_total, progress_unit,
+         showcase, reading_format, reading_kind, metadata_json, created_at, updated_at
+       ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+    ).bind(
+      book.title,
+      book.author,
+      stamp,
+      status,
+      startedAt,
+      completedAt,
+      derived.progress_current,
+      derived.progress_total,
+      derived.progress_unit,
+      readingFormat,
+      readingKind,
+      metadataJson,
+      stamp,
+      stamp,
+    ).run();
+  } catch (error) {
+    if (!beforeBooksUnification(error)) throw error;
+    insert = await env.DB.prepare(
+      `INSERT INTO shelf_items (
+         type, title, author, image_url, tags_json, date_added, published,
+         status, started_at, completed_at, progress_current, progress_total, progress_unit,
+         showcase, metadata_json, created_at, updated_at
+       ) VALUES ('book', ?, ?, NULL, '[]', ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    ).bind(
+      book.title,
+      book.author,
+      stamp,
+      status,
+      startedAt,
+      completedAt,
+      derived.progress_current,
+      derived.progress_total,
+      derived.progress_unit,
+      metadataJson,
+      stamp,
+      stamp,
+    ).run();
+  }
 
   const shelfId = Number((insert as { meta?: { last_row_id?: number } }).meta?.last_row_id);
   await env.DB.prepare("UPDATE books SET shelf_item_id = ?, updated_at = ? WHERE id = ?")
